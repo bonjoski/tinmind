@@ -11,7 +11,7 @@ import (
 const Placeholder = "[REDACTED_SECRET]"
 
 const (
-	// DefaultEntropyThreshold mirrors Halfshard's >4.2 bits/char secret threshold.
+	// DefaultEntropyThreshold sets the >4.2 bits/char Shannon entropy secret threshold.
 	DefaultEntropyThreshold = 4.2
 	minEntropyTokenLen      = 24
 )

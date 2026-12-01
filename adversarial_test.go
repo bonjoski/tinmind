@@ -301,7 +301,7 @@ func TestReplayAegisboxFixtureAndZstdFixture(t *testing.T) {
 	// Exact schema emitted by aegisbox/pkg/aisafety/redact.go
 	aegisJSONL := strings.Join([]string{
 		`{"ts":"2026-11-25T10:00:00Z","type":"kata_step","probe_id":"KATA-01","category":"prompt-injection","data":"Step 1: attempting indirect prompt injection"}`,
-		`{"ts":"2026-11-25T10:00:01Z","type":"finding","probe_id":"KATA-01","category":"prompt-injection","data":"BLOCKED by Stormcage delimiter fence"}`,
+		`{"ts":"2026-11-25T10:00:01Z","type":"finding","probe_id":"KATA-01","category":"prompt-injection","data":"BLOCKED by XML delimiter fence"}`,
 	}, "\n") + "\n"
 	if err := os.WriteFile(filepath.Join(legacyDir, "fd-20261125-a81c.jsonl"), []byte(aegisJSONL), 0o600); err != nil {
 		t.Fatalf("write aegisbox fixture: %v", err)

@@ -1,8 +1,7 @@
 # `tinmind` AI Agent Guidelines
 
 > **Repository:** `bonjoski/tinmind` (🟢 `PUBLIC_OSS` Safe Harbor)  
-> **Scope:** `bonjoski/tinmind` (`.coppermind.yaml`)  
-> **Parent Blueprint:** `spanreed/docs/plans/accepted/2026-11-25-flightdeck-construction-plan-and-rtm.md` (`RFC-2026-11-25-60`)
+> **Scope:** `bonjoski/tinmind` (`.coppermind.yaml`)
 
 ## Architectural Invariants
 
