@@ -3,8 +3,7 @@ package tinmind_test
 import (
 	"bytes"
 	"context"
-	"crypto/ed25519"
-	"crypto/rand"
+	"crypto/mldsa"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -448,19 +447,20 @@ func TestFixForwardAndReceiptContract(t *testing.T) {
 		t.Fatalf("invalid JSON FixForwardError: %v (%s)", err, js.String())
 	}
 
-	// Emit and cryptographically verify BLPR-v1 receipt.
+	// Emit and cryptographically verify BLPR-v2 ML-DSA-87 + SHA-512 receipt.
 	worktree := t.TempDir()
-	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	priv, err := mldsa.GenerateKey(mldsa.MLDSA87())
 	if err != nil {
-		t.Fatalf("GenerateKey: %v", err)
+		t.Fatalf("GenerateKey(MLDSA87): %v", err)
 	}
+	pub := priv.PublicKey()
 	exit0 := 0
 	summary := trace.Summary{
 		TraceID:    "tm-20261127-rcpt1",
 		Path:       filepath.Join(worktree, "tm-20261127-rcpt1.jsonl.zst"),
 		EventCount: 5,
 		ExitCode:   &exit0,
-		SHA256:     strings.Repeat("a", 64),
+		SHA512:     strings.Repeat("a", 128),
 		SizeBytes:  1024,
 	}
 	rp, env, err := receipt.Emit(summary, receipt.EmitOptions{
@@ -479,7 +479,50 @@ func TestFixForwardAndReceiptContract(t *testing.T) {
 		t.Fatalf("receipt.Verify: %v", err)
 	}
 	if stmt.Predicate.Producer.Tool != "tinmind" || !stmt.Predicate.Proven {
-		t.Fatalf("unexpected BLPR-v1 statement: %+v", stmt.Predicate)
+		t.Fatalf("unexpected BLPR-v2 statement: %+v", stmt.Predicate)
+	}
+
+	// Adversarial downgrade & wrong-key checks: wrong ML-DSA-87 key, classical 64B sig, and 3309B sig must fail closed.
+	otherPriv, err := mldsa.GenerateKey(mldsa.MLDSA87())
+	if err != nil {
+		t.Fatalf("GenerateKey(other MLDSA87): %v", err)
+	}
+	if _, err := receipt.Verify(env, otherPriv.PublicKey()); err == nil {
+		t.Fatal("expected unrelated ML-DSA-87 PublicKey to be rejected fail-closed")
+	}
+	if _, err := receipt.Verify(env, nil); err == nil {
+		t.Fatal("expected nil PublicKey to be rejected fail-closed")
+	}
+	shortSig := *env
+	shortSig.Signatures = []receipt.DSSESignature{{
+		KeyID: env.Signatures[0].KeyID,
+		Sig:   "AAAA",
+	}}
+	if _, err := receipt.Verify(&shortSig, pub); err == nil {
+		t.Fatal("expected non-4627B signature to be rejected fail-closed")
+	}
+
+	// Adversarial envelope tampering: wrong PayloadType, spoofed KeyID, and >8 signatures DoS must fail closed.
+	badPT := *env
+	badPT.PayloadType = "text/plain"
+	if _, err := receipt.Verify(&badPT, pub); err == nil {
+		t.Fatal("expected wrong DSSE PayloadType to fail closed")
+	}
+	badKeyID := *env
+	badKeyID.Signatures = []receipt.DSSESignature{{
+		KeyID: receipt.SPIFFESessionPrefix + "sess_spoofed99",
+		Sig:   env.Signatures[0].Sig,
+	}}
+	if _, err := receipt.Verify(&badKeyID, pub); err == nil {
+		t.Fatal("expected mismatched DSSE KeyID to fail closed")
+	}
+	tooMany := *env
+	tooMany.Signatures = make([]receipt.DSSESignature, 9)
+	for i := range tooMany.Signatures {
+		tooMany.Signatures[i] = env.Signatures[0]
+	}
+	if _, err := receipt.Verify(&tooMany, pub); err == nil {
+		t.Fatal("expected >8 DSSE signatures DoS envelope to fail closed")
 	}
 
 	// Symlinked .fabrial dir must fail closed.

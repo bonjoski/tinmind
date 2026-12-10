@@ -106,6 +106,7 @@ type Summary struct {
 	Duration      time.Duration `json:"duration_ns"`
 	ExitCode      *int          `json:"exit_code,omitempty"`
 	Command       string        `json:"command,omitempty"`
+	SHA512        string        `json:"sha512,omitempty"`
 	SHA256        string        `json:"sha256,omitempty"`
 	SizeBytes     int64         `json:"size_bytes"`
 }

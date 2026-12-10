@@ -3,7 +3,7 @@ package trace
 import (
 	"bufio"
 	"bytes"
-	"crypto/sha256"
+	"crypto/sha512"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -11,6 +11,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strings"
 	"sync"
@@ -176,7 +177,7 @@ func NewWriter(opts WriterOptions) (*Writer, error) {
 		return nil, fmt.Errorf("create trace file %q: %w", filename, err)
 	}
 
-	h := sha256.New()
+	h := sha512.New()
 	mw := io.MultiWriter(f, h)
 	w := &Writer{
 		traceID:      traceID,
@@ -244,8 +245,8 @@ func (w *Writer) WriteEvent(ev Event) error {
 	return nil
 }
 
-// Close flushes buffers, closes zstd stream and file, and returns final size & SHA-256 digest.
-func (w *Writer) Close() (sha256Hex string, sizeBytes int64, err error) {
+// Close flushes buffers, closes zstd stream and file, and returns final size & SHA-512 digest.
+func (w *Writer) Close() (sha512Hex string, sizeBytes int64, err error) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	if w.closed {
@@ -665,7 +666,15 @@ func Prune(traceDir string, maxBytes int64, maxAge time.Duration) (*PruneResult,
 	defer func() { _ = root.Close() }()
 
 	// Non-blocking lock so N=8 parallel subagents never contend on pruning.
-	lockFile, err := root.OpenFile(".prune.lock", os.O_CREATE|os.O_RDWR, 0o600)
+	// Retry transient ENOENT from concurrent Darwin APFS openat(O_CREAT|O_NOFOLLOW) races.
+	var lockFile *os.File
+	for attempt := 0; attempt < 5; attempt++ {
+		lockFile, err = root.OpenFile(".prune.lock", os.O_CREATE|os.O_RDWR, 0o600)
+		if err == nil || !errors.Is(err, os.ErrNotExist) {
+			break
+		}
+		runtime.Gosched()
+	}
 	if err != nil {
 		return nil, err
 	}

@@ -309,7 +309,7 @@ func Record(ctx context.Context, args []string, opts Options) (*Result, error) {
 			Duration:      endTime.Sub(startTime),
 			ExitCode:      &exitCode,
 			Command:       cmdStr,
-			SHA256:        shaHex,
+			SHA512:        shaHex,
 			SizeBytes:     sizeBytes,
 		},
 	}, nil

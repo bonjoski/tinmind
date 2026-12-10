@@ -1,7 +1,7 @@
 package receipt
 
 import (
-	"crypto/ed25519"
+	"crypto/mldsa"
 	"crypto/rand"
 	"encoding/base64"
 	"encoding/hex"
@@ -24,13 +24,17 @@ const (
 	DSSEPayloadType     = "application/vnd.in-toto+json"
 	SchemaVersionV1     = "1.0.0"
 	SPIFFESessionPrefix = "spiffe://bonjoski.local/session/"
-	StageTesting        = "testing_validation"
+	StageTesting          = "testing_validation"
+	mldsa87SigSize        = 4627
+	maxEnvelopeSignatures = 8
+	maxEnvelopePayloadB64 = 1 << 20 // 1 MiB base64 payload ceiling
+	maxSignatureB64       = 8192    // ~6172 chars for 4627-byte ML-DSA-87 sig
 )
 
 var (
 	sessionIDRe = regexp.MustCompile(`^sess_[0-9A-Za-z]+$`)
 	headSHARe   = regexp.MustCompile(`^[a-f0-9]{7,64}$`)
-	sha256HexRe = regexp.MustCompile(`^[a-f0-9]{64}$`)
+	sha512HexRe = regexp.MustCompile(`^[a-f0-9]{128}$`)
 
 	ErrInvalidSessionID = errors.New("invalid BLPR-v1 session ID")
 	ErrSymlinkDetected  = errors.New("symlink detected in receipt storage path (fail-closed)")
@@ -95,8 +99,8 @@ type EmitOptions struct {
 	WorktreeRoot    string
 	SessionID       string
 	WorktreeHeadSHA string
-	ActorMode       string             // "sdlc" or "aidlc"
-	SigningKey      ed25519.PrivateKey // Ephemeral key generated if nil
+	ActorMode       string            // "sdlc" or "aidlc"
+	SigningKey      *mldsa.PrivateKey // Ephemeral ML-DSA-87 key generated if nil
 }
 
 // Emit writes a signed BLPR-v1 DSSE receipt attesting a recorded Tinmind trace into
@@ -141,9 +145,9 @@ func Emit(summary trace.Summary, opts EmitOptions) (string, *DSSEEnvelope, error
 		actorMode = "aidlc"
 	}
 
-	digest := strings.ToLower(strings.TrimSpace(summary.SHA256))
-	if !sha256HexRe.MatchString(digest) {
-		return "", nil, fmt.Errorf("invalid trace sha256 digest %q", digest)
+	digest := strings.ToLower(strings.TrimSpace(summary.SHA512))
+	if !sha512HexRe.MatchString(digest) {
+		return "", nil, fmt.Errorf("invalid trace sha512 digest %q", digest)
 	}
 
 	var rcptBytes [12]byte
@@ -176,7 +180,7 @@ func Emit(summary trace.Summary, opts EmitOptions) (string, *DSSEEnvelope, error
 		Type: StatementTypeV1,
 		Subject: []Subject{{
 			Name:   filepath.Base(summary.Path),
-			Digest: map[string]string{"sha256": digest},
+			Digest: map[string]string{"sha512": digest},
 		}},
 		PredicateType: PredicateTypeV1,
 		Predicate: Predicate{
@@ -205,15 +209,20 @@ func Emit(summary trace.Summary, opts EmitOptions) (string, *DSSEEnvelope, error
 	}
 
 	priv := opts.SigningKey
-	if len(priv) != ed25519.PrivateKeySize {
-		_, priv, err = ed25519.GenerateKey(rand.Reader)
+	if priv == nil {
+		priv, err = mldsa.GenerateKey(mldsa.MLDSA87())
 		if err != nil {
 			return "", nil, err
 		}
+	} else if priv.PublicKey().Parameters() != mldsa.MLDSA87() {
+		return "", nil, fmt.Errorf("unsupported ML-DSA parameter set %v (CNSA 2.0 requires ML-DSA-87)", priv.PublicKey().Parameters())
 	}
 
 	pae := dssePAE(DSSEPayloadType, payload)
-	sig := ed25519.Sign(priv, pae)
+	sig, err := priv.Sign(nil, pae, nil)
+	if err != nil {
+		return "", nil, fmt.Errorf("sign DSSE receipt: %w", err)
+	}
 
 	env := &DSSEEnvelope{
 		PayloadType: DSSEPayloadType,
@@ -231,26 +240,62 @@ func Emit(summary trace.Summary, opts EmitOptions) (string, *DSSEEnvelope, error
 	return outPath, env, nil
 }
 
-// Verify checks the Ed25519 DSSE signature on env against pub.
-func Verify(env *DSSEEnvelope, pub ed25519.PublicKey) (*Statement, error) {
+// Verify checks the ML-DSA-87 DSSE signature on env against pub (CNSA 2.0 fail-closed).
+func Verify(env *DSSEEnvelope, pub *mldsa.PublicKey) (*Statement, error) {
 	if env == nil || len(env.Signatures) == 0 {
 		return nil, errors.New("empty DSSE envelope")
+	}
+	if len(env.Signatures) > maxEnvelopeSignatures {
+		return nil, fmt.Errorf("too many DSSE signatures: %d (max %d)", len(env.Signatures), maxEnvelopeSignatures)
+	}
+	if env.PayloadType != DSSEPayloadType {
+		return nil, fmt.Errorf("unexpected DSSE payloadType %q (want %q)", env.PayloadType, DSSEPayloadType)
+	}
+	if len(env.Payload) == 0 || len(env.Payload) > maxEnvelopePayloadB64 {
+		return nil, fmt.Errorf("invalid DSSE payload size (%d bytes)", len(env.Payload))
+	}
+	if pub == nil {
+		return nil, errors.New("nil ML-DSA-87 public key")
+	}
+	if pub.Parameters() != mldsa.MLDSA87() {
+		return nil, fmt.Errorf("unsupported ML-DSA parameter set %v (CNSA 2.0 requires ML-DSA-87)", pub.Parameters())
 	}
 	payload, err := base64.StdEncoding.DecodeString(env.Payload)
 	if err != nil {
 		return nil, fmt.Errorf("decode payload: %w", err)
 	}
-	sig, err := base64.StdEncoding.DecodeString(env.Signatures[0].Sig)
-	if err != nil {
-		return nil, fmt.Errorf("decode sig: %w", err)
-	}
 	pae := dssePAE(env.PayloadType, payload)
-	if !ed25519.Verify(pub, pae, sig) {
+
+	var verifiedKeyID string
+	verified := false
+	for _, entry := range env.Signatures {
+		if len(entry.Sig) == 0 || len(entry.Sig) > maxSignatureB64 {
+			continue
+		}
+		sig, derr := base64.StdEncoding.DecodeString(entry.Sig)
+		if derr != nil || len(sig) != mldsa87SigSize {
+			continue
+		}
+		if verr := mldsa.Verify(pub, pae, sig, nil); verr == nil {
+			verified = true
+			verifiedKeyID = entry.KeyID
+			break
+		}
+	}
+	if !verified {
 		return nil, errors.New("DSSE signature verification failed")
 	}
+
 	var stmt Statement
 	if err := json.Unmarshal(payload, &stmt); err != nil {
 		return nil, fmt.Errorf("unmarshal statement: %w", err)
+	}
+	if stmt.Type != StatementTypeV1 || stmt.PredicateType != PredicateTypeV1 {
+		return nil, fmt.Errorf("unexpected statement type/predicateType (%q / %q)", stmt.Type, stmt.PredicateType)
+	}
+	expectedKeyID := SPIFFESessionPrefix + stmt.Predicate.Session.SessionID
+	if !sessionIDRe.MatchString(stmt.Predicate.Session.SessionID) || verifiedKeyID != expectedKeyID {
+		return nil, fmt.Errorf("DSSE keyid %q does not match statement session %q", verifiedKeyID, expectedKeyID)
 	}
 	return &stmt, nil
 }
