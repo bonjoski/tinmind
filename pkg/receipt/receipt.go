@@ -19,11 +19,11 @@ import (
 )
 
 const (
-	StatementTypeV1     = "https://in-toto.io/Statement/v1"
-	PredicateTypeV1     = "https://bonjoski.dev/attestation/paved-road/v1"
-	DSSEPayloadType     = "application/vnd.in-toto+json"
-	SchemaVersionV1     = "1.0.0"
-	SPIFFESessionPrefix = "spiffe://bonjoski.local/session/"
+	StatementTypeV1       = "https://in-toto.io/Statement/v1"
+	PredicateTypeV1       = "https://bonjoski.dev/attestation/paved-road/v1"
+	DSSEPayloadType       = "application/vnd.in-toto+json"
+	SchemaVersionV1       = "1.0.0"
+	SPIFFESessionPrefix   = "spiffe://bonjoski.local/session/"
 	StageTesting          = "testing_validation"
 	mldsa87SigSize        = 4627
 	maxEnvelopeSignatures = 8
