@@ -242,8 +242,15 @@ func Record(ctx context.Context, args []string, opts Options) (*Result, error) {
 	signal.Stop(sigCh)
 	close(sigCh)
 	<-sigDone
+	// Allow the PTY reader goroutine to drain any buffered child output until slave-close EOF/EIO.
+	// Only force-close ptmx after a bounded grace period if a detached grandchild holds the slave fd open.
+	select {
+	case <-readDone:
+	case <-time.After(500 * time.Millisecond):
+		_ = ptmx.Close()
+		<-readDone
+	}
 	_ = ptmx.Close()
-	<-readDone
 
 	exitCode := 0
 	if waitErr != nil {
