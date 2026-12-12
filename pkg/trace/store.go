@@ -86,6 +86,38 @@ func EnsureSafeTraceDir(traceDir string) error {
 	return verifyDirOwnership(abs, fi)
 }
 
+// VerifySafeTraceDirReadOnly validates an existing traceDir without mutating the filesystem
+// (no os.MkdirAll), failing closed on symlinks, non-directories, wrong ownership, or group/world write bits.
+func VerifySafeTraceDirReadOnly(traceDir string) (os.FileInfo, error) {
+	if strings.TrimSpace(traceDir) == "" {
+		return nil, fmt.Errorf("%w: empty trace directory", ErrUnsafeTraceDir)
+	}
+	abs, err := filepath.Abs(traceDir)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrUnsafeTraceDir, err)
+	}
+	if err := checkNoSymlinkIfExists(filepath.Dir(abs)); err != nil {
+		return nil, err
+	}
+	fi, err := os.Lstat(abs)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil, err
+		}
+		return nil, fmt.Errorf("%w: lstat %q: %v", ErrUnsafeTraceDir, abs, err)
+	}
+	if fi.Mode()&os.ModeSymlink != 0 {
+		return nil, fmt.Errorf("%w: trace directory %q is a symlink", ErrSymlinkRefused, abs)
+	}
+	if !fi.IsDir() {
+		return nil, fmt.Errorf("%w: %q is not a directory", ErrUnsafeTraceDir, abs)
+	}
+	if err := verifyDirOwnership(abs, fi); err != nil {
+		return nil, err
+	}
+	return fi, nil
+}
+
 func checkNoSymlinkIfExists(p string) error {
 	fi, err := os.Lstat(p)
 	if err != nil {
