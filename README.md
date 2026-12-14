@@ -29,7 +29,7 @@ flowchart LR
 - **Sub-0.05ms PTY Hot Path:** Non-blocking 16 MiB circular ring buffer decouples terminal I/O from compression and disk I/O — child sessions never stall.
 - **Pre-Disk Secret Redaction:** Scrubs API keys, PEM blocks, Bearer/JWT tokens, and high-entropy secrets (`>4.2 bits/char`) *before* bytes touch disk (`0600` inside `0700` `os.OpenRoot`).
 - **Safe-ANSI Replay by Default:** Strips `OSC-52` clipboard writes, DCS/APC/PM sequences, C1 controls, and Unicode Bidi overrides while keeping terminal colors intact.
-- **Ecosystem Native:** Replays [`aegisbox`](https://github.com/bonjoski/aegisbox) traces (`~/.flightdeck/traces/*.jsonl`) out of the box, exports `<=16 MiB` post-mortems straight into `coppermind ingest-flightdeck`, and emits `BLPR-v1` DSSE receipts.
+- **Ecosystem Native:** Replays [`aegisbox`](https://github.com/bonjoski/aegisbox) traces (`~/.flightdeck/traces/*.jsonl`) out of the box, exports `<=16 MiB` post-mortems straight into `coppermind ingest-tinmind`, and emits `BLPR-v1` DSSE receipts.
 - **100% Local Safe Harbor:** Zero network sockets, zero cloud telemetry, zero Touch ID stalls across $N=8$ parallel worktrees.
 
 ---
@@ -56,34 +56,42 @@ go install github.com/bonjoski/tinmind/cmd/tinmind@latest
 # Record an interactive agent or test run (strict '--' delimiter prevents flag smuggling)
 tinmind record -- go test ./...
 tinmind record --session-id feat-auth -- claude
+tinmind record --receipt -q -- go test ./...   # prints bare trace_id + emits BLPR-v1 DSSE receipt
+```
+
+Sample `tinmind record -- go test ./...` output (STDERR):
+
+```text
+● tinmind: recorded tm-20261214-a81c (42 events, exit 0)
+  Replay: tinmind replay tm-20261214-a81c
 ```
 
 ### 2. Replay a Derailed Session or `aegisbox` Kata Trace Safely
 
 ```bash
-# List recent recordings (including legacy ~/.flightdeck/traces from aegisbox)
+# List recent recordings (or replay the latest primary trace; add --include-legacy for ~/.flightdeck/traces)
 tinmind list
+tinmind replay latest --speed 2.0
 
-# Fast-forward replay at 2x speed (Safe-ANSI strips OSC-52 clipboard attacks by default)
-tinmind replay tm-20261127-a81c --speed 2.0
+# Verify BLPR-v1 ML-DSA-87 + SHA-512 receipt integrity before trusting or exporting a trace
+tinmind verify latest --json
 
-# Step through failures interactively
+# Step through failures interactively (requires a TTY; fails closed exit 2 in CI)
 tinmind replay tm-20261127-a81c --step --failures-only
 ```
 
 ### 3. Feed Failure → Fix Post-Mortems Straight into `coppermind`
 
 ```bash
-tinmind export tm-20261127-a81c --for-coppermind -o /tmp/trace.jsonl && \
-  coppermind ingest-flightdeck /tmp/trace.jsonl
+tinmind export latest --for-coppermind -o - | coppermind ingest-tinmind -
 ```
 
-### 4. Inspect & Prune Local Storage
+### 4. Inspect, Verify & Prune Local Storage
 
 ```bash
-tinmind inspect tm-20261127-a81c --failures-only --json
-tinmind prune --max-mb 500 --max-days 7
-tinmind doctor
+tinmind inspect latest --failures-only --json
+tinmind prune --max-mb 500 --max-days 7 --dry-run --json
+tinmind doctor --fix --dry-run --json
 ```
 
 See [docs/use-cases/01-debugging-derailed-agent-swarms.md](docs/use-cases/01-debugging-derailed-agent-swarms.md) for a complete multi-agent debugging walkthrough.

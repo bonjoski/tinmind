@@ -3,11 +3,14 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/bonjoski/tinmind/pkg/trace"
 	"github.com/bonjoski/tinmind/pkg/ux"
 	"github.com/bonjoski/tinmind/pkg/version"
 )
@@ -110,7 +113,7 @@ func TestCLI_RecordInspectReplayExportPruneDoctor(t *testing.T) {
 
 func TestCLI_HelpStdoutUnknownFlagsAndEnvJSON(t *testing.T) {
 	// Every subcommand --help must print to STDOUT and exit 0 with empty STDERR.
-	subcommands := []string{"record", "replay", "list", "inspect", "export", "prune", "doctor", "version"}
+	subcommands := []string{"record", "replay", "list", "inspect", "export", "verify", "prune", "doctor", "completion", "version"}
 	for _, sub := range subcommands {
 		var stdout, stderr bytes.Buffer
 		code := run([]string{sub, "--help"}, nil, &stdout, &stderr)
@@ -264,5 +267,206 @@ func TestCLI_ExportStdoutDashAndDoctorReadOnly(t *testing.T) {
 	stderr.Reset()
 	if code := run([]string{"doctor", "--strict", "--json"}, nil, &stdout, &stderr); code == 0 {
 		t.Fatalf("expected non-zero exit for doctor --strict when legacy traces warn is active (out=%q)", stdout.String())
+	}
+}
+
+func TestCLI_Wave6DoctorFixPruneDryRunVerifyAndCompletion(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("TINMIND_TRACE_DIR", "")
+	t.Setenv("FABRIAL_SESSION_ID", "")
+
+	// Worktree dir for .fabrial/receipts
+	wt := t.TempDir()
+	origWD, _ := os.Getwd()
+	if err := os.Chdir(wt); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chdir(origWD) })
+
+	// 1. record --receipt -q writes bare trace_id on stderr and creates receipt + mldsa87 pubkey
+	var stdout, stderr bytes.Buffer
+	if code := run([]string{"record", "--receipt", "-q", "--", "/bin/sh", "-c", "echo verify-ok"}, nil, &stdout, &stderr); code != 0 {
+		t.Fatalf("record --receipt -q exit=%d err=%q", code, stderr.String())
+	}
+	if !strings.Contains(stdout.String(), "verify-ok") {
+		t.Errorf("record -q suppressed child PTY stdout: %q", stdout.String())
+	}
+	traceID := strings.TrimSpace(stderr.String())
+	if !strings.HasPrefix(traceID, "tm-") || strings.Contains(traceID, "\n") {
+		t.Fatalf("record -q expected bare single-line trace_id on stderr, got %q", stderr.String())
+	}
+
+	// 2. verify latest --json exits 0 on valid signed trace
+	stdout.Reset()
+	stderr.Reset()
+	if code := run([]string{"verify", "latest", "--json"}, nil, &stdout, &stderr); code != 0 {
+		t.Fatalf("verify latest failed: exit=%d err=%q", code, stderr.String())
+	}
+	var ver map[string]any
+	if err := json.Unmarshal(stdout.Bytes(), &ver); err != nil || ver["verified"] != true {
+		t.Fatalf("verify output unexpected: %v (%s)", err, stdout.String())
+	}
+
+	// 3. Headless replay --step fails closed with exit 2
+	stdout.Reset()
+	stderr.Reset()
+	if code := run([]string{"replay", "latest", "--step", "--json"}, strings.NewReader("\n"), &stdout, &stderr); code != ux.ExitUsageErr {
+		t.Fatalf("headless replay --step exit=%d, want %d (stderr=%q)", code, ux.ExitUsageErr, stderr.String())
+	}
+	if !strings.Contains(stderr.String(), "TINMIND_NON_TTY_STEP") {
+		t.Errorf("missing TINMIND_NON_TTY_STEP error code: %q", stderr.String())
+	}
+
+	// 4. prune --dry-run reports candidate ID without deleting files
+	traceDir := filepath.Join(home, ".tinmind", "traces")
+	traceFile := filepath.Join(traceDir, traceID+".jsonl.zst")
+	if err := os.Chtimes(traceFile, time.Now().Add(-48*time.Hour), time.Now().Add(-48*time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	stdout.Reset()
+	stderr.Reset()
+	if code := run([]string{"prune", "--max-days", "1", "--dry-run", "--json"}, nil, &stdout, &stderr); code != 0 {
+		t.Fatalf("prune --dry-run failed: exit=%d err=%q", code, stderr.String())
+	}
+	var pruneRep map[string]any
+	if err := json.Unmarshal(stdout.Bytes(), &pruneRep); err != nil || pruneRep["dry_run"] != true {
+		t.Fatalf("unexpected prune --dry-run output: %s", stdout.String())
+	}
+	if _, err := os.Lstat(traceFile); err != nil {
+		t.Fatalf("prune --dry-run deleted trace file: %v", err)
+	}
+
+	// 5. Tampering trace file forces verify latest to exit 3 (TINMIND_TAMPER_DETECTED)
+	if err := os.WriteFile(traceFile, []byte("tampered-bytes"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	stdout.Reset()
+	stderr.Reset()
+	if code := run([]string{"verify", "latest", "--json"}, nil, &stdout, &stderr); code != exitVerifyTamper {
+		t.Fatalf("tampered verify exit=%d, want %d (out=%q err=%q)", code, exitVerifyTamper, stdout.String(), stderr.String())
+	}
+	if !strings.Contains(stderr.String(), "TINMIND_TAMPER_DETECTED") {
+		t.Errorf("tampered verify missing TINMIND_TAMPER_DETECTED: %q", stderr.String())
+	}
+
+	// 6. doctor --strict right after record passes even with persistent .prune.lock;
+	// doctor --fix --dry-run preserves loose perms; doctor --fix repairs dir/file perms while keeping regular .prune.lock
+	_ = os.WriteFile(filepath.Join(traceDir, ".prune.lock"), []byte(""), 0o600)
+	stdout.Reset()
+	stderr.Reset()
+	if code := run([]string{"doctor", "--strict", "--json"}, nil, &stdout, &stderr); code != 0 {
+		t.Fatalf("doctor --strict after record failed with persistent .prune.lock: exit=%d out=%q err=%q", code, stdout.String(), stderr.String())
+	}
+
+	_ = os.Chmod(traceDir, 0o750)
+	_ = os.Chmod(traceFile, 0o644)
+	stdout.Reset()
+	stderr.Reset()
+	if code := run([]string{"doctor", "--fix", "--dry-run", "--json"}, nil, &stdout, &stderr); code != 0 {
+		t.Fatalf("doctor --fix --dry-run exit=%d err=%q", code, stderr.String())
+	}
+	if fi, _ := os.Lstat(traceDir); fi.Mode().Perm() != 0o750 {
+		t.Fatalf("doctor --fix --dry-run mutated dir mode to %04o", fi.Mode().Perm())
+	}
+	stdout.Reset()
+	stderr.Reset()
+	if code := run([]string{"doctor", "--fix", "--strict", "--json"}, nil, &stdout, &stderr); code != 0 {
+		t.Fatalf("doctor --fix --strict exit=%d out=%q err=%q", code, stdout.String(), stderr.String())
+	}
+	if fi, _ := os.Lstat(traceDir); fi.Mode().Perm() != 0o700 {
+		t.Errorf("expected repaired dir mode 0700, got %04o", fi.Mode().Perm())
+	}
+	if fi, _ := os.Lstat(traceFile); fi.Mode().Perm() != 0o600 {
+		t.Errorf("expected repaired file mode 0600, got %04o", fi.Mode().Perm())
+	}
+	if _, err := os.Lstat(filepath.Join(traceDir, ".prune.lock")); err != nil {
+		t.Errorf("expected regular .prune.lock preserved by doctor --fix, got err=%v", err)
+	}
+
+	// 7. Symlinked .prune.lock fails closed (ExitSecurityErr)
+	_ = os.Remove(filepath.Join(traceDir, ".prune.lock"))
+	if err := os.Symlink(traceFile, filepath.Join(traceDir, ".prune.lock")); err != nil {
+		t.Fatalf("symlink .prune.lock: %v", err)
+	}
+	stdout.Reset()
+	stderr.Reset()
+	if code := run([]string{"doctor", "--fix", "--json"}, nil, &stdout, &stderr); code != ux.ExitSecurityErr {
+		t.Fatalf("expected ExitSecurityErr on symlinked .prune.lock, got %d (out=%q err=%q)", code, stdout.String(), stderr.String())
+	}
+
+	// 8. latest selector isolates primary traces unless --include-legacy is passed
+	isoHome := t.TempDir()
+	t.Setenv("HOME", isoHome)
+	_ = os.MkdirAll(filepath.Join(isoHome, ".tinmind", "traces"), 0o700)
+	_ = os.MkdirAll(filepath.Join(isoHome, ".flightdeck", "traces"), 0o700)
+	_ = os.WriteFile(filepath.Join(isoHome, ".flightdeck", "traces", "tm-leg-only.jsonl"), []byte(`{"type":"stdout","data":"legacy-payload"}`+"\n"), 0o600)
+	stdout.Reset()
+	stderr.Reset()
+	if code := run([]string{"inspect", "latest", "--json"}, nil, &stdout, &stderr); code != ux.ExitNotFound {
+		t.Fatalf("expected latest without --include-legacy to fail ExitNotFound, got %d (out=%q err=%q)", code, stdout.String(), stderr.String())
+	}
+	stdout.Reset()
+	stderr.Reset()
+	if code := run([]string{"inspect", "latest", "--include-legacy", "--json"}, nil, &stdout, &stderr); code != 0 {
+		t.Fatalf("expected latest --include-legacy to succeed, got %d (err=%q)", code, stderr.String())
+	}
+
+	// 9. completion bash/zsh/fish + reject extra positional args
+	for _, sh := range []string{"bash", "zsh", "fish"} {
+		stdout.Reset()
+		stderr.Reset()
+		if code := run([]string{"completion", sh}, nil, &stdout, &stderr); code != 0 || !strings.Contains(stdout.String(), "tinmind") || stderr.Len() != 0 {
+			t.Errorf("completion %s failed: exit=%d stderr=%q", sh, code, stderr.String())
+		}
+	}
+	stdout.Reset()
+	stderr.Reset()
+	if code := run([]string{"completion", "zsh", "extra"}, nil, &stdout, &stderr); code != ux.ExitUsageErr {
+		t.Errorf("completion extra arg expected ExitUsageErr (%d), got %d", ux.ExitUsageErr, code)
+	}
+
+	// 10. Symlinked/corrupt workstation mldsa87.key must fail closed, and unpinned receipt.pub is ignored
+	keyDir := filepath.Join(t.TempDir(), "tinmind-home")
+	_ = os.MkdirAll(keyDir, 0o700)
+	_ = os.WriteFile(filepath.Join(keyDir, "mldsa87.key"), []byte("corrupt-short-key"), 0o600)
+	if _, err := loadOrCreateWorkstationMLDSA87Key(keyDir); err == nil {
+		t.Errorf("expected corrupt mldsa87.key to fail closed without overwriting")
+	}
+	if got, _ := os.ReadFile(filepath.Join(keyDir, "mldsa87.key")); string(got) != "corrupt-short-key" {
+		t.Errorf("corrupt mldsa87.key was overwritten!")
+	}
+	_ = os.Remove(filepath.Join(keyDir, "mldsa87.key"))
+	victimKey := filepath.Join(t.TempDir(), "victim")
+	_ = os.WriteFile(victimKey, []byte("keep"), 0o600)
+	_ = os.Symlink(victimKey, filepath.Join(keyDir, "mldsa87.key"))
+	if _, err := loadOrCreateWorkstationMLDSA87Key(keyDir); !errors.Is(err, trace.ErrSymlinkRefused) {
+		t.Errorf("expected symlinked mldsa87.key to fail ErrSymlinkRefused, got %v", err)
+	}
+
+	// Unpinned <receipt>.pub beside receipt must NOT be trusted when workstation mldsa87.pub is absent
+	unpinnedHome := t.TempDir()
+	t.Setenv("HOME", unpinnedHome)
+	_ = os.MkdirAll(filepath.Join(unpinnedHome, ".tinmind", "traces"), 0o700)
+	if code := run([]string{"record", "--json", "--", "/bin/sh", "-c", "echo unpinned"}, nil, &stdout, &stderr); code != 0 {
+		t.Fatalf("record for unpinned test failed: %d", code)
+	}
+	stdout.Reset()
+	stderr.Reset()
+	rcptFake := filepath.Join(unpinnedHome, ".tinmind", "traces", "fake.receipt.dsse.json")
+	_ = os.WriteFile(rcptFake, []byte(`{"payloadType":"application/vnd.in-toto+json","payload":"e30=","signatures":[{"keyid":"k","sig":"AA=="}]}`), 0o600)
+	_ = os.WriteFile(rcptFake+".pub", []byte("untrusted-pub"), 0o600)
+	if code := run([]string{"verify", "latest", "--receipt", rcptFake, "--json"}, nil, &stdout, &stderr); code != ux.ExitGeneralErr || !strings.Contains(stderr.String(), "TINMIND_PUBKEY_NOT_FOUND") {
+		t.Errorf("expected unpinned <receipt>.pub to be ignored (TINMIND_PUBKEY_NOT_FOUND), got code=%d stderr=%q", code, stderr.String())
+	}
+
+	// Non-TTY /dev/null with replay --step fails closed with TINMIND_NON_TTY_STEP
+	if devNull, err := os.Open(os.DevNull); err == nil {
+		defer devNull.Close()
+		stdout.Reset()
+		stderr.Reset()
+		if code := run([]string{"replay", "latest", "--step", "--json"}, devNull, &stdout, &stderr); code != ux.ExitUsageErr || !strings.Contains(stderr.String(), "TINMIND_NON_TTY_STEP") {
+			t.Errorf("expected /dev/null --step ExitUsageErr TINMIND_NON_TTY_STEP, got %d stderr=%q", code, stderr.String())
+		}
 	}
 }

@@ -1,7 +1,9 @@
-# tinmind
+# tinmind (`bonjoski/tinmind` v0.2.2)
 
 > Sovereign local PTY flight recorder & deterministic TTY replay for autonomous coding agents (`bonjoski/tinmind`, Apache-2.0, Go 1.27+).
 
-- `tinmind record -- <cmd>`: Captures PTY streams via a non-blocking 16 MiB ring buffer (`<0.05ms` write overhead) with pre-disk secret redaction (`0600` inside `os.OpenRoot`) and `.jsonl.zst` streaming compression.
-- `tinmind replay <id>`: Deterministic playback of Tinmind `.jsonl.zst` and Aegisbox `.jsonl` traces with `--safe-ansi` enabled by default (blocking OSC-52 clipboard writes and control injections).
-- `tinmind list` / `inspect` / `export --for-coppermind` / `prune` / `doctor`: Local trace management, `<=16 MiB` Coppermind post-mortem export, `BLPR-v1` DSSE receipts, and 500 MiB / 7-day FIFO pruning.
+- `tinmind record [--receipt] [-q] [--json] -- <cmd>`: Captures PTY streams via a non-blocking 16 MiB ring buffer (`<0.05ms` write overhead) with pre-disk secret redaction (`0600` inside `os.OpenRoot`) and `.jsonl.zst` compression (`-q` prints bare `trace_id`).
+- `tinmind replay <id|latest> [--include-legacy] [--step]`: Deterministic playback of Tinmind `.jsonl.zst` and Aegisbox `.jsonl` traces (`--safe-ansi` default-on; `latest` scopes to `~/.tinmind/traces` unless `--include-legacy` is passed; `--step` fails closed `exit 2` on non-TTY).
+- `tinmind verify <id|latest> [--receipt <dsse.json>] [--pubkey <mldsa87.pub>] [--json]`: Validates `BLPR-v1` DSSE `ML-DSA-87` signatures and `SHA-512` trace digests (`exit 3` on tamper, `exit 0` verified).
+- `tinmind export <id|latest> --for-coppermind [-o <path|->]`: Streams clean `<=16 MiB` JSONL to stdout (`-o -`) or `0600` file for `coppermind ingest-tinmind`.
+- `tinmind list` / `inspect` / `prune [--dry-run] [--json]` / `doctor [--fix] [--dry-run] [--strict] [--json]` / `completion <bash|zsh|fish>` / `version [--json]`.

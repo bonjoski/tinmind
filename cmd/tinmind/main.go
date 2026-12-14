@@ -2,6 +2,12 @@ package main
 
 import (
 	"context"
+	"crypto/mldsa"
+	"crypto/rand"
+	"crypto/sha512"
+	"crypto/subtle"
+	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -22,6 +28,7 @@ import (
 	"github.com/bonjoski/tinmind/pkg/trace"
 	"github.com/bonjoski/tinmind/pkg/ux"
 	"github.com/bonjoski/tinmind/pkg/version"
+	"golang.org/x/term"
 )
 
 func main() {
@@ -52,10 +59,14 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		return cmdInspect(rest, stdout, stderr)
 	case "export":
 		return cmdExport(rest, stdout, stderr)
+	case "verify":
+		return cmdVerify(rest, stdout, stderr)
 	case "prune":
 		return cmdPrune(rest, stdout, stderr)
 	case "doctor":
 		return cmdDoctor(rest, stdout, stderr)
+	case "completion":
+		return cmdCompletion(rest, stdout, stderr)
 	default:
 		asJSON := resolveJSONFlag(args, defaultJSONOutput())
 		showWhy := resolveBoolFlag(args, "why")
@@ -76,7 +87,7 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 			Code:           "TINMIND_UNKNOWN_COMMAND",
 			Summary:        fmt.Sprintf("unknown command %q", sub),
 			RemediationCmd: "tinmind --help",
-			WhyOneLiner:    "Supported commands: record, replay, list, inspect, export, prune, doctor, version.",
+			WhyOneLiner:    "Supported commands: record, replay, list, inspect, export, verify, prune, doctor, completion, version.",
 			ExitCode:       ux.ExitUsageErr,
 		}
 		_ = ff.Render(stderr, asJSON, showWhy)
@@ -89,14 +100,16 @@ func printHelp(w io.Writer) {
 
 Core Workflow:
   tinmind record [flags] -- <command> [args...]   Record a session with pre-disk secret redaction
-  tinmind replay <trace-id> [flags]               Replay a recorded or Aegisbox trace (--safe-ansi default)
-  tinmind list [--limit N] [--json]               List local traces (including legacy ~/.flightdeck/traces)
-  tinmind inspect <trace-id> [--failures-only]    Summarize events, exit codes, and security findings
-  tinmind export <trace-id> [-o <path|->]         Export clean <=16 MiB JSONL for coppermind
+  tinmind replay <trace-id|latest> [flags]        Replay a primary trace (--include-legacy for ~/.flightdeck)
+  tinmind list [--limit N] [--json]               List local traces
+  tinmind inspect <trace-id|latest> [flags]       Summarize events, exit codes, and security findings
+  tinmind export <trace-id|latest> [-o <path|->]  Export clean <=16 MiB JSONL for coppermind (-o - for stdout)
+  tinmind verify <trace-id|latest> [--json]       Verify BLPR-v1 DSSE ML-DSA-87 signature & SHA-512 digest
 
 Maintenance & Diagnostics:
-  tinmind prune [--max-mb 500] [--max-days 7]     Enforce FIFO disk quota and retention window
-  tinmind doctor [--strict] [--json]              Verify trace directory safety, permissions, and quota
+  tinmind prune [--dry-run] [--max-mb 500]        Enforce FIFO disk quota and retention window
+  tinmind doctor [--fix] [--dry-run] [--strict]   Verify trace directory safety, permissions, and quota
+  tinmind completion <bash|zsh|fish>              Generate shell autocompletion script
   tinmind version [--json]                        Print version and build provenance
 
 Environment:
@@ -145,6 +158,8 @@ func cmdRecord(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	recordStdin := fs.Bool("record-stdin", false, "also record stdin keystrokes (default false)")
 	emitReceipt := fs.Bool("receipt", false, "emit a BLPR-v1 DSSE receipt into .fabrial/receipts/")
 	asJSON := fs.Bool("json", defaultJSONOutput(), "emit summary as JSON on stderr")
+	quiet := fs.Bool("quiet", false, "suppress status banner and print bare trace_id")
+	fs.BoolVar(quiet, "q", false, "suppress status banner and print bare trace_id (alias)")
 	showWhy := fs.Bool("why", false, "show deep explanation on error")
 
 	if code, ok := parseTinmindFlags(fs, flagArgs, stdout, stderr, "Usage: tinmind record [flags] -- <command> [args...]", "TINMIND_RECORD_FLAGS", "tinmind record -- go test ./..."); !ok {
@@ -188,8 +203,17 @@ func cmdRecord(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 
 	var receiptPath string
 	if *emitReceipt || strings.TrimSpace(os.Getenv("FABRIAL_SESSION_ID")) != "" {
-		if rp, _, rerr := receipt.Emit(res.Summary, receipt.EmitOptions{}); rerr == nil {
-			receiptPath = rp
+		signingKey, kErr := loadOrCreateWorkstationMLDSA87Key(filepath.Dir(dir))
+		if kErr != nil {
+			return renderTraceErr(stderr, kErr, *asJSON, *showWhy)
+		}
+		rp, env, rErr := receipt.Emit(res.Summary, receipt.EmitOptions{SigningKey: signingKey})
+		if rErr != nil {
+			return renderTraceErr(stderr, rErr, *asJSON, *showWhy)
+		}
+		receiptPath = rp
+		if sErr := saveTraceReceiptSidecar(dir, res.Summary.TraceID, env); sErr != nil {
+			return renderTraceErr(stderr, sErr, *asJSON, *showWhy)
 		}
 	}
 
@@ -200,6 +224,8 @@ func cmdRecord(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 			"receipt_path": receiptPath,
 		}
 		_ = json.NewEncoder(stderr).Encode(payload)
+	} else if *quiet {
+		_, _ = fmt.Fprintln(stderr, res.Summary.TraceID)
 	} else {
 		_, _ = fmt.Fprintf(stderr, "● tinmind: recorded %s (%d events, exit %d)\n  Replay: tinmind replay %s\n",
 			res.Summary.TraceID, res.Summary.EventCount, res.ExitCode, res.Summary.TraceID)
@@ -220,11 +246,12 @@ func cmdReplay(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	filter := fs.String("filter", "", "only show events of this type (stdout, finding, cmd_exit, ...)")
 	failuresOnly := fs.Bool("failures-only", false, "only display failed commands and findings")
 	traceDir := fs.String("trace-dir", "", "override trace directory")
+	includeLegacy := fs.Bool("include-legacy", false, "include legacy ~/.flightdeck/traces when resolving 'latest'")
 	asJSON := fs.Bool("json", defaultJSONOutput(), "emit error/stats as JSON")
 	showWhy := fs.Bool("why", false, "show deep explanation on error")
 
 	traceArg, flagArgs := extractFirstPositional(args)
-	if code, ok := parseTinmindFlags(fs, flagArgs, stdout, stderr, "Usage: tinmind replay <trace-id> [flags]", "TINMIND_REPLAY_FLAGS", "tinmind replay <trace-id>"); !ok {
+	if code, ok := parseTinmindFlags(fs, flagArgs, stdout, stderr, "Usage: tinmind replay <trace-id|latest> [flags]", "TINMIND_REPLAY_FLAGS", "tinmind replay <trace-id>"); !ok {
 		return code
 	}
 	if traceArg != "" && fs.NArg() > 0 {
@@ -241,12 +268,22 @@ func cmdReplay(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	if traceArg == "" {
 		return renderUsageErr(stderr, "TINMIND_MISSING_TRACE_ID", "trace ID is required", "tinmind list", *asJSON, *showWhy)
 	}
+	if *step && !isInteractiveTTY(stdin) {
+		return renderFixForward(stderr, &ux.FixForwardError{
+			Tool:           "tinmind",
+			Code:           "TINMIND_NON_TTY_STEP",
+			Summary:        "replay --step requires an interactive terminal (TTY)",
+			RemediationCmd: fmt.Sprintf("tinmind replay %s --speed 0", traceArg),
+			WhyOneLiner:    "Stepped playback waits for interactive Enter keystrokes and fails closed in non-TTY / CI pipes.",
+			ExitCode:       ux.ExitUsageErr,
+		}, *asJSON, *showWhy)
+	}
 
 	dir, err := resolvePrimaryDir(*traceDir)
 	if err != nil {
 		return renderTraceErr(stderr, err, *asJSON, *showWhy)
 	}
-	info, err := trace.ResolveTrace(dir, traceArg, fallbackDirs(*traceDir)...)
+	info, err := resolveTraceOrLatest(dir, traceArg, *includeLegacy, fallbackDirs(*traceDir)...)
 	if err != nil {
 		return renderTraceErr(stderr, err, *asJSON, *showWhy)
 	}
@@ -325,11 +362,12 @@ func cmdInspect(args []string, stdout, stderr io.Writer) int {
 	fs.SetOutput(io.Discard)
 	failuresOnly := fs.Bool("failures-only", false, "include only failures and findings")
 	traceDir := fs.String("trace-dir", "", "override trace directory")
+	includeLegacy := fs.Bool("include-legacy", false, "include legacy ~/.flightdeck/traces when resolving 'latest'")
 	asJSON := fs.Bool("json", defaultJSONOutput(), "output JSON")
 	showWhy := fs.Bool("why", false, "show deep explanation on error")
 
 	traceArg, flagArgs := extractFirstPositional(args)
-	if code, ok := parseTinmindFlags(fs, flagArgs, stdout, stderr, "Usage: tinmind inspect <trace-id> [--failures-only] [--trace-dir <dir>] [--json]", "TINMIND_INSPECT_FLAGS", "tinmind inspect <trace-id>"); !ok {
+	if code, ok := parseTinmindFlags(fs, flagArgs, stdout, stderr, "Usage: tinmind inspect <trace-id|latest> [--failures-only] [--trace-dir <dir>] [--include-legacy] [--json]", "TINMIND_INSPECT_FLAGS", "tinmind inspect <trace-id>"); !ok {
 		return code
 	}
 	if traceArg != "" && fs.NArg() > 0 {
@@ -351,7 +389,7 @@ func cmdInspect(args []string, stdout, stderr io.Writer) int {
 	if err != nil {
 		return renderTraceErr(stderr, err, *asJSON, *showWhy)
 	}
-	info, err := trace.ResolveTrace(dir, traceArg, fallbackDirs(*traceDir)...)
+	info, err := resolveTraceOrLatest(dir, traceArg, *includeLegacy, fallbackDirs(*traceDir)...)
 	if err != nil {
 		return renderTraceErr(stderr, err, *asJSON, *showWhy)
 	}
@@ -438,11 +476,12 @@ func cmdExport(args []string, stdout, stderr io.Writer) int {
 	forCoppermind := fs.Bool("for-coppermind", true, "export <=16 MiB ANSI-stripped JSONL for coppermind")
 	outPath := fs.String("o", "", "output file path (default or '-' writes to stdout)")
 	traceDir := fs.String("trace-dir", "", "override trace directory")
+	includeLegacy := fs.Bool("include-legacy", false, "include legacy ~/.flightdeck/traces when resolving 'latest'")
 	asJSON := fs.Bool("json", defaultJSONOutput(), "output metadata as JSON (when writing to -o <file>)")
 	showWhy := fs.Bool("why", false, "show deep explanation on error")
 
 	traceArg, flagArgs := extractFirstPositional(args)
-	if code, ok := parseTinmindFlags(fs, flagArgs, stdout, stderr, "Usage: tinmind export <trace-id> [--for-coppermind] [-o <path|->] [--json]", "TINMIND_EXPORT_FLAGS", "tinmind export <trace-id> --for-coppermind"); !ok {
+	if code, ok := parseTinmindFlags(fs, flagArgs, stdout, stderr, "Usage: tinmind export <trace-id|latest> [--for-coppermind] [-o <path|->] [--include-legacy] [--json]", "TINMIND_EXPORT_FLAGS", "tinmind export <trace-id> --for-coppermind"); !ok {
 		return code
 	}
 	if traceArg != "" && fs.NArg() > 0 {
@@ -465,7 +504,7 @@ func cmdExport(args []string, stdout, stderr io.Writer) int {
 	if err != nil {
 		return renderTraceErr(stderr, err, *asJSON, *showWhy)
 	}
-	info, err := trace.ResolveTrace(dir, traceArg, fallbackDirs(*traceDir)...)
+	info, err := resolveTraceOrLatest(dir, traceArg, *includeLegacy, fallbackDirs(*traceDir)...)
 	if err != nil {
 		return renderTraceErr(stderr, err, *asJSON, *showWhy)
 	}
@@ -525,20 +564,27 @@ func cmdPrune(args []string, stdout, stderr io.Writer) int {
 	maxMB := fs.Int64("max-mb", 500, "maximum total trace storage in MiB")
 	maxDays := fs.Int("max-days", 7, "maximum trace age in days")
 	traceDir := fs.String("trace-dir", "", "override trace directory")
+	dryRun := fs.Bool("dry-run", false, "preview eligible deletions without removing traces")
+	fs.BoolVar(dryRun, "n", false, "preview eligible deletions (alias for --dry-run)")
 	asJSON := fs.Bool("json", defaultJSONOutput(), "output JSON")
 	showWhy := fs.Bool("why", false, "show deep explanation on error")
 
-	if code, ok := parseTinmindFlags(fs, args, stdout, stderr, "Usage: tinmind prune [--max-mb 500] [--max-days 7] [--trace-dir <dir>] [--json]", "TINMIND_PRUNE_FLAGS", "tinmind prune --max-mb 500 --max-days 7"); !ok {
+	if code, ok := parseTinmindFlags(fs, args, stdout, stderr, "Usage: tinmind prune [--max-mb 500] [--max-days 7] [--dry-run|-n] [--trace-dir <dir>] [--json]", "TINMIND_PRUNE_FLAGS", "tinmind prune --max-mb 500 --max-days 7 --dry-run"); !ok {
 		return code
 	}
 	if fs.NArg() > 0 {
-		return renderUsageErr(stderr, "TINMIND_PRUNE_ARGS", fmt.Sprintf("unexpected argument %q", fs.Arg(0)), "tinmind prune [--max-mb 500] [--max-days 7]", *asJSON, *showWhy)
+		return renderUsageErr(stderr, "TINMIND_PRUNE_ARGS", fmt.Sprintf("unexpected argument %q", fs.Arg(0)), "tinmind prune [--max-mb 500] [--max-days 7] [--dry-run]", *asJSON, *showWhy)
 	}
 	dir, err := resolvePrimaryDir(*traceDir)
 	if err != nil {
 		return renderTraceErr(stderr, err, *asJSON, *showWhy)
 	}
-	res, err := trace.Prune(dir, *maxMB*1024*1024, time.Duration(*maxDays)*24*time.Hour)
+	var res *trace.PruneResult
+	if *dryRun {
+		res, err = trace.PruneDryRun(dir, *maxMB*1024*1024, time.Duration(*maxDays)*24*time.Hour)
+	} else {
+		res, err = trace.Prune(dir, *maxMB*1024*1024, time.Duration(*maxDays)*24*time.Hour)
+	}
 	if err != nil {
 		return renderTraceErr(stderr, err, *asJSON, *showWhy)
 	}
@@ -546,8 +592,13 @@ func cmdPrune(args []string, stdout, stderr io.Writer) int {
 		_ = json.NewEncoder(stdout).Encode(res)
 		return ux.ExitOK
 	}
-	_, _ = fmt.Fprintf(stdout, "Pruned %d trace(s) (%d bytes freed); %d kept (%d bytes remaining)\n",
-		res.RemovedFiles, res.FreedBytes, res.KeptFiles, res.RemainingB)
+	if *dryRun {
+		_, _ = fmt.Fprintf(stdout, "[dry-run] Would prune %d trace(s) (%d bytes reclaimable); %d kept (%d bytes remaining)\n",
+			res.RemovedFiles, res.FreedBytes, res.KeptFiles, res.RemainingB)
+	} else {
+		_, _ = fmt.Fprintf(stdout, "Pruned %d trace(s) (%d bytes freed); %d kept (%d bytes remaining)\n",
+			res.RemovedFiles, res.FreedBytes, res.KeptFiles, res.RemainingB)
+	}
 	return ux.ExitOK
 }
 
@@ -563,21 +614,25 @@ func cmdDoctor(args []string, stdout, stderr io.Writer) int {
 	fs.SetOutput(io.Discard)
 	traceDir := fs.String("trace-dir", "", "override trace directory")
 	strict := fs.Bool("strict", false, "fail non-zero on any warn or fail check")
+	fixFlag := fs.Bool("fix", false, "safely tighten permissions (0700 dir / 0600 files) and clean stale unheld .prune.lock (refuses symlinks)")
+	dryRun := fs.Bool("dry-run", false, "preview --fix actions without mutating the filesystem")
 	asJSON := fs.Bool("json", defaultJSONOutput(), "output JSON")
 	showWhy := fs.Bool("why", false, "show deep explanation on error")
 
-	if code, ok := parseTinmindFlags(fs, args, stdout, stderr, "Usage: tinmind doctor [--trace-dir <dir>] [--strict] [--json]", "TINMIND_DOCTOR_FLAGS", "tinmind doctor"); !ok {
+	if code, ok := parseTinmindFlags(fs, args, stdout, stderr, "Usage: tinmind doctor [--trace-dir <dir>] [--fix] [--dry-run] [--strict] [--json]", "TINMIND_DOCTOR_FLAGS", "tinmind doctor"); !ok {
 		return code
 	}
 	if fs.NArg() > 0 {
-		return renderUsageErr(stderr, "TINMIND_DOCTOR_ARGS", fmt.Sprintf("unexpected argument %q", fs.Arg(0)), "tinmind doctor [--strict] [--json]", *asJSON, *showWhy)
+		return renderUsageErr(stderr, "TINMIND_DOCTOR_ARGS", fmt.Sprintf("unexpected argument %q", fs.Arg(0)), "tinmind doctor [--fix] [--dry-run] [--strict] [--json]", *asJSON, *showWhy)
 	}
 	dir, err := resolvePrimaryDir(*traceDir)
 	if err != nil {
 		return renderTraceErr(stderr, err, *asJSON, *showWhy)
 	}
 
-	checks := make([]doctorCheck, 0, 4)
+	checks := make([]doctorCheck, 0, 5)
+	fixesApplied := make([]string, 0)
+	plannedFixes := make([]string, 0)
 	overallStatus := "ok"
 	exitCode := ux.ExitOK
 
@@ -605,11 +660,24 @@ func cmdDoctor(args []string, stdout, stderr io.Writer) int {
 	} else {
 		perm := dirFI.Mode().Perm()
 		if runtime.GOOS != "windows" && perm&0o077 != 0 {
+			if *fixFlag && !*dryRun {
+				if cErr := chmodDirNoFollow(dir, 0o700); cErr == nil {
+					fixesApplied = append(fixesApplied, fmt.Sprintf("chmod 0700 %s", dir))
+					if refreshed, rErr := os.Lstat(dir); rErr == nil {
+						dirFI = refreshed
+						perm = dirFI.Mode().Perm()
+					}
+				}
+			} else if *fixFlag && *dryRun {
+				plannedFixes = append(plannedFixes, fmt.Sprintf("chmod 0700 %s", dir))
+			}
+		}
+		if runtime.GOOS != "windows" && perm&0o077 != 0 {
 			checks = append(checks, doctorCheck{
 				Name:        "trace-dir-safety",
 				Status:      "warn",
 				Detail:      fmt.Sprintf("%s has mode %04o (recommend 0700)", ux.SanitizeSingleLine(dir), perm),
-				Remediation: fmt.Sprintf("chmod 0700 %q", ux.SanitizeSingleLine(dir)),
+				Remediation: fmt.Sprintf("tinmind doctor --fix --trace-dir %q", ux.SanitizeSingleLine(dir)),
 			})
 			overallStatus = "degraded"
 			if *strict {
@@ -648,7 +716,8 @@ func cmdDoctor(args []string, stdout, stderr io.Writer) int {
 			continue
 		}
 		if primaryRoot != nil {
-			fi, lerr := primaryRoot.Lstat(filepath.Base(t.Path))
+			base := filepath.Base(t.Path)
+			fi, lerr := primaryRoot.Lstat(base)
 			if lerr != nil {
 				if os.IsNotExist(lerr) {
 					continue
@@ -659,6 +728,15 @@ func cmdDoctor(args []string, stdout, stderr io.Writer) int {
 				return renderTraceErr(stderr, fmt.Errorf("%w: %s", trace.ErrSymlinkRefused, t.Path), *asJSON, *showWhy)
 			}
 			if runtime.GOOS != "windows" && fi.Mode().Perm()&0o077 != 0 {
+				if *fixFlag && !*dryRun {
+					full := filepath.Join(dir, base)
+					if chmodFileInRoot(primaryRoot, base, 0o600) == nil {
+						fixesApplied = append(fixesApplied, fmt.Sprintf("chmod 0600 %s", full))
+						continue
+					}
+				} else if *fixFlag && *dryRun {
+					plannedFixes = append(plannedFixes, fmt.Sprintf("chmod 0600 %s", filepath.Join(dir, base)))
+				}
 				looseFiles++
 			}
 		}
@@ -669,7 +747,7 @@ func cmdDoctor(args []string, stdout, stderr io.Writer) int {
 			Name:        "trace-file-perms",
 			Status:      "warn",
 			Detail:      fmt.Sprintf("%d trace file(s) have group/other permissions wider than 0600", looseFiles),
-			Remediation: fmt.Sprintf("chmod 0600 %q/*", ux.SanitizeSingleLine(dir)),
+			Remediation: fmt.Sprintf("tinmind doctor --fix --trace-dir %q", ux.SanitizeSingleLine(dir)),
 		})
 		if overallStatus == "ok" {
 			overallStatus = "degraded"
@@ -683,6 +761,31 @@ func cmdDoctor(args []string, stdout, stderr io.Writer) int {
 			Status: "pass",
 			Detail: "all primary trace files are 0600 or stricter",
 		})
+	}
+
+	// Prune-lock hygiene check (fail closed on symlink or non-regular lockfile; do not unlink persistent flock inode)
+	if primaryRoot != nil {
+		if lfi, lerr := primaryRoot.Lstat(".prune.lock"); lerr == nil {
+			if lfi.Mode()&os.ModeSymlink != 0 {
+				return renderTraceErr(stderr, fmt.Errorf("%w: %s", trace.ErrSymlinkRefused, filepath.Join(dir, ".prune.lock")), *asJSON, *showWhy)
+			}
+			if !lfi.Mode().IsRegular() {
+				return renderTraceErr(stderr, fmt.Errorf("%w: %s is not a regular file", trace.ErrUnsafeTraceDir, filepath.Join(dir, ".prune.lock")), *asJSON, *showWhy)
+			}
+			checks = append(checks, doctorCheck{
+				Name:   "prune-lock-hygiene",
+				Status: "pass",
+				Detail: "prune lock healthy/clean",
+			})
+		} else if os.IsNotExist(lerr) {
+			checks = append(checks, doctorCheck{
+				Name:   "prune-lock-hygiene",
+				Status: "pass",
+				Detail: "no .prune.lock present",
+			})
+		} else {
+			return renderTraceErr(stderr, fmt.Errorf("%w: lstat .prune.lock: %v", trace.ErrUnsafeTraceDir, lerr), *asJSON, *showWhy)
+		}
 	}
 
 	if len(fallbackDirs(*traceDir)) == 0 {
@@ -738,6 +841,7 @@ func cmdDoctor(args []string, stdout, stderr io.Writer) int {
 		"tool":            "tinmind",
 		"version":         version.Version,
 		"status":          overallStatus,
+		"dry_run":         *dryRun,
 		"trace_dir":       dir,
 		"trace_count":     len(traces),
 		"legacy_traces":   legacyCount,
@@ -745,6 +849,8 @@ func cmdDoctor(args []string, stdout, stderr io.Writer) int {
 		"quota_bytes":     trace.DefaultQuotaBytes,
 		"safe_ansi_mode":  "default-on",
 		"network_sockets": 0,
+		"fixes_applied":   fixesApplied,
+		"planned_fixes":   plannedFixes,
 		"checks":          checks,
 	}
 	if *asJSON {
@@ -757,10 +863,509 @@ func cmdDoctor(args []string, stdout, stderr io.Writer) int {
 	}
 	_, _ = fmt.Fprintf(stdout, "%s tinmind v%s %s | dir=%s | traces=%d (legacy=%d) | size=%d B / 500 MiB\n",
 		icon, version.Version, overallStatus, ux.SanitizeSingleLine(dir), len(traces), legacyCount, totalBytes)
+	for _, f := range fixesApplied {
+		_, _ = fmt.Fprintf(stdout, "  [FIXED] %s\n", ux.SanitizeSingleLine(f))
+	}
+	for _, f := range plannedFixes {
+		_, _ = fmt.Fprintf(stdout, "  [DRY-RUN] would %s\n", ux.SanitizeSingleLine(f))
+	}
 	for _, c := range checks {
 		_, _ = fmt.Fprintf(stdout, "  [%s] %s: %s\n", strings.ToUpper(c.Status), c.Name, ux.SanitizeSingleLine(c.Detail))
 	}
 	return exitCode
+}
+
+const exitVerifyTamper = 3
+
+func cmdVerify(args []string, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("verify", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	receiptFlag := fs.String("receipt", "", "path to BLPR-v1 DSSE receipt (.dsse.json)")
+	pubKeyFlag := fs.String("pubkey", "", "path to raw/hex/base64 ML-DSA-87 public key")
+	traceDir := fs.String("trace-dir", "", "override trace directory")
+	includeLegacy := fs.Bool("include-legacy", false, "include legacy ~/.flightdeck/traces when resolving 'latest'")
+	asJSON := fs.Bool("json", defaultJSONOutput(), "output JSON")
+	showWhy := fs.Bool("why", false, "show deep explanation on error")
+
+	traceArg, flagArgs := extractFirstPositional(args)
+	if code, ok := parseTinmindFlags(fs, flagArgs, stdout, stderr, "Usage: tinmind verify <trace-id|latest> [--receipt <dsse.json>] [--pubkey <mldsa87.pub>] [--trace-dir <dir>] [--include-legacy] [--json]", "TINMIND_VERIFY_FLAGS", "tinmind verify latest --json"); !ok {
+		return code
+	}
+	if traceArg != "" && fs.NArg() > 0 {
+		return renderUsageErr(stderr, "TINMIND_VERIFY_ARGS", fmt.Sprintf("unexpected extra argument %q", fs.Arg(0)), "tinmind verify <trace-id|latest> [--json]", *asJSON, *showWhy)
+	}
+	if traceArg == "" {
+		if fs.NArg() > 1 {
+			return renderUsageErr(stderr, "TINMIND_VERIFY_ARGS", fmt.Sprintf("unexpected extra argument %q", fs.Arg(1)), "tinmind verify <trace-id|latest> [--json]", *asJSON, *showWhy)
+		}
+		if fs.NArg() == 1 {
+			traceArg = fs.Arg(0)
+		}
+	}
+	if traceArg == "" {
+		return renderUsageErr(stderr, "TINMIND_MISSING_TRACE_ID", "trace ID or 'latest' is required", "tinmind verify latest", *asJSON, *showWhy)
+	}
+
+	dir, err := resolvePrimaryDir(*traceDir)
+	if err != nil {
+		return renderTraceErr(stderr, err, *asJSON, *showWhy)
+	}
+	info, err := resolveTraceOrLatest(dir, traceArg, *includeLegacy, fallbackDirs(*traceDir)...)
+	if err != nil {
+		return renderTraceErr(stderr, err, *asJSON, *showWhy)
+	}
+
+	rcptPath := strings.TrimSpace(*receiptFlag)
+	if rcptPath == "" {
+		candidate := filepath.Join(dir, info.ID+".receipt.dsse.json")
+		if _, sErr := os.Lstat(candidate); sErr == nil {
+			rcptPath = candidate
+		}
+	}
+	if rcptPath == "" {
+		return renderFixForward(stderr, &ux.FixForwardError{
+			Tool:           "tinmind",
+			Code:           "TINMIND_RECEIPT_NOT_FOUND",
+			Summary:        fmt.Sprintf("no BLPR-v1 DSSE receipt found for trace %s", info.ID),
+			RemediationCmd: fmt.Sprintf("tinmind verify %s --receipt <file.dsse.json> --pubkey <mldsa87.pub>", info.ID),
+			WhyOneLiner:    "Verify validates ML-DSA-87 DSSE signatures and SHA-512 trace digests against an emitted BLPR-v1 receipt.",
+			ExitCode:       ux.ExitGeneralErr,
+		}, *asJSON, *showWhy)
+	}
+
+	rcptFI, lErr := os.Lstat(rcptPath)
+	if lErr != nil {
+		return renderTraceErr(stderr, lErr, *asJSON, *showWhy)
+	}
+	if rcptFI.Mode()&os.ModeSymlink != 0 {
+		return renderTraceErr(stderr, fmt.Errorf("%w: %s", trace.ErrSymlinkRefused, rcptPath), *asJSON, *showWhy)
+	}
+	rcptBytes, err := readRegularLimited(rcptPath, 2*1024*1024)
+	if err != nil {
+		return renderTraceErr(stderr, err, *asJSON, *showWhy)
+	}
+	var env receipt.DSSEEnvelope
+	if err := json.Unmarshal(rcptBytes, &env); err != nil {
+		return renderFixForward(stderr, &ux.FixForwardError{
+			Tool:           "tinmind",
+			Code:           "TINMIND_TAMPER_DETECTED",
+			Summary:        fmt.Sprintf("corrupt DSSE receipt %s: %v", rcptPath, err),
+			RemediationCmd: "tinmind record --receipt -- <command>",
+			WhyOneLiner:    "Tampered or malformed DSSE receipts are rejected fail-closed with exit 3.",
+			ExitCode:       exitVerifyTamper,
+		}, *asJSON, *showWhy)
+	}
+
+	pubPath := strings.TrimSpace(*pubKeyFlag)
+	if pubPath == "" {
+		cand := filepath.Join(filepath.Dir(dir), "mldsa87.pub")
+		if _, sErr := os.Lstat(cand); sErr == nil {
+			pubPath = cand
+		}
+	}
+	if pubPath == "" {
+		return renderFixForward(stderr, &ux.FixForwardError{
+			Tool:           "tinmind",
+			Code:           "TINMIND_PUBKEY_NOT_FOUND",
+			Summary:        "ML-DSA-87 verification public key not found",
+			RemediationCmd: fmt.Sprintf("tinmind verify %s --receipt %q --pubkey <mldsa87.pub>", info.ID, rcptPath),
+			WhyOneLiner:    "Pass --pubkey <file> or record with --receipt to populate ~/.tinmind/mldsa87.pub.",
+			ExitCode:       ux.ExitGeneralErr,
+		}, *asJSON, *showWhy)
+	}
+	pub, pErr := loadMLDSA87PublicKey(pubPath)
+	if pErr != nil {
+		if errors.Is(pErr, trace.ErrSymlinkRefused) {
+			return renderTraceErr(stderr, pErr, *asJSON, *showWhy)
+		}
+		return renderFixForward(stderr, &ux.FixForwardError{
+			Tool:           "tinmind",
+			Code:           "TINMIND_INVALID_PUBKEY",
+			Summary:        fmt.Sprintf("invalid ML-DSA-87 public key %s: %v", pubPath, pErr),
+			RemediationCmd: "tinmind verify --pubkey <mldsa87.pub> <trace-id>",
+			WhyOneLiner:    "Verify requires a valid FIPS 204 ML-DSA-87 public key (raw, hex, or base64).",
+			ExitCode:       exitVerifyTamper,
+		}, *asJSON, *showWhy)
+	}
+
+	stmt, verifiedKeyID, vErr := receipt.VerifyWithKeyID(&env, pub)
+	if vErr != nil {
+		return renderFixForward(stderr, &ux.FixForwardError{
+			Tool:           "tinmind",
+			Code:           "TINMIND_TAMPER_DETECTED",
+			Summary:        fmt.Sprintf("BLPR-v1 DSSE ML-DSA-87 signature verification failed: %v", vErr),
+			RemediationCmd: "tinmind inspect " + info.ID,
+			WhyOneLiner:    "The DSSE receipt signature did not verify under the pinned ML-DSA-87 public key.",
+			ExitCode:       exitVerifyTamper,
+		}, *asJSON, *showWhy)
+	}
+
+	if len(stmt.Subject) == 0 {
+		return renderFixForward(stderr, &ux.FixForwardError{
+			Tool:           "tinmind",
+			Code:           "TINMIND_TAMPER_DETECTED",
+			Summary:        "BLPR-v1 statement contains zero subjects",
+			RemediationCmd: "tinmind inspect " + info.ID,
+			WhyOneLiner:    "Verified receipts must bind a SHA-512 trace file digest subject.",
+			ExitCode:       exitVerifyTamper,
+		}, *asJSON, *showWhy)
+	}
+	expectedSHA := strings.ToLower(strings.TrimSpace(stmt.Subject[0].Digest["sha512"]))
+	actualSHA, sErr := hashTraceSHA512(info)
+	if sErr != nil {
+		return renderTraceErr(stderr, sErr, *asJSON, *showWhy)
+	}
+	if len(expectedSHA) != 128 || subtle.ConstantTimeCompare([]byte(actualSHA), []byte(expectedSHA)) != 1 {
+		return renderFixForward(stderr, &ux.FixForwardError{
+			Tool:           "tinmind",
+			Code:           "TINMIND_TAMPER_DETECTED",
+			Summary:        fmt.Sprintf("SHA-512 trace digest mismatch for %s (trace altered after receipt signing)", info.ID),
+			RemediationCmd: "tinmind inspect " + info.ID,
+			WhyOneLiner:    "Trace file contents no longer match the SHA-512 digest sealed in the BLPR-v1 receipt.",
+			ExitCode:       exitVerifyTamper,
+		}, *asJSON, *showWhy)
+	}
+
+	var claimsMap map[string]any
+	if err := json.Unmarshal(stmt.Predicate.Claims, &claimsMap); err != nil {
+		return renderFixForward(stderr, &ux.FixForwardError{
+			Tool:           "tinmind",
+			Code:           "TINMIND_TAMPER_DETECTED",
+			Summary:        fmt.Sprintf("receipt claims missing or malformed: %v", err),
+			RemediationCmd: "tinmind inspect " + info.ID,
+			WhyOneLiner:    "BLPR-v1 receipts must carry valid JSON claims binding trace_id.",
+			ExitCode:       exitVerifyTamper,
+		}, *asJSON, *showWhy)
+	}
+	cid, _ := claimsMap["trace_id"].(string)
+	if strings.TrimSpace(cid) == "" || cid != info.ID {
+		return renderFixForward(stderr, &ux.FixForwardError{
+			Tool:           "tinmind",
+			Code:           "TINMIND_TAMPER_DETECTED",
+			Summary:        fmt.Sprintf("receipt bound to trace %q, expected %q", cid, info.ID),
+			RemediationCmd: "tinmind list",
+			WhyOneLiner:    "Receipt claim trace_id must match the target trace.",
+			ExitCode:       exitVerifyTamper,
+		}, *asJSON, *showWhy)
+	}
+
+	if *asJSON {
+		_ = json.NewEncoder(stdout).Encode(map[string]any{
+			"verified":      true,
+			"trace_id":      info.ID,
+			"sha512":        actualSHA,
+			"receipt_id":    stmt.Predicate.ReceiptID,
+			"receipt_path":  rcptPath,
+			"predicate":     stmt.PredicateType,
+			"signer_keyid":  verifiedKeyID,
+		})
+		return ux.ExitOK
+	}
+	_, _ = fmt.Fprintf(stdout, "✓ Verified trace %s (ML-DSA-87 DSSE + SHA-512=%s...%s, receipt=%s)\n",
+		info.ID, actualSHA[:12], actualSHA[len(actualSHA)-12:], stmt.Predicate.ReceiptID)
+	return ux.ExitOK
+}
+
+func cmdCompletion(args []string, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("completion", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	asJSON := fs.Bool("json", defaultJSONOutput(), "output error as JSON")
+	showWhy := fs.Bool("why", false, "show deep explanation on error")
+
+	shellArg, flagArgs := extractFirstPositional(args)
+	if code, ok := parseTinmindFlags(fs, flagArgs, stdout, stderr, "Usage: tinmind completion <bash|zsh|fish>", "TINMIND_COMPLETION_FLAGS", "tinmind completion zsh"); !ok {
+		return code
+	}
+	if shellArg != "" && fs.NArg() > 0 {
+		return renderUsageErr(stderr, "TINMIND_COMPLETION_ARGS", fmt.Sprintf("unexpected extra argument %q", fs.Arg(0)), "tinmind completion <bash|zsh|fish>", *asJSON, *showWhy)
+	}
+	if shellArg == "" {
+		if fs.NArg() > 1 {
+			return renderUsageErr(stderr, "TINMIND_COMPLETION_ARGS", fmt.Sprintf("unexpected extra argument %q", fs.Arg(1)), "tinmind completion <bash|zsh|fish>", *asJSON, *showWhy)
+		}
+		if fs.NArg() == 1 {
+			shellArg = fs.Arg(0)
+		}
+	}
+	if strings.TrimSpace(shellArg) == "" {
+		return renderUsageErr(stderr, "TINMIND_MISSING_SHELL", "shell argument required (bash, zsh, or fish)", "tinmind completion zsh", *asJSON, *showWhy)
+	}
+	cmds := "record replay list inspect export verify prune doctor completion version"
+	switch strings.ToLower(strings.TrimSpace(shellArg)) {
+	case "bash":
+		_, _ = fmt.Fprintf(stdout, "# bash completion for tinmind\n_tinmind_completions() {\n  local cur=\"${COMP_WORDS[COMP_CWORD]}\"\n  if [[ ${COMP_CWORD} -eq 1 ]]; then\n    COMPREPLY=( $(compgen -W \"%s --help --version\" -- \"${cur}\") )\n    return 0\n  fi\n}\ncomplete -F _tinmind_completions tinmind\n", cmds)
+	case "zsh":
+		_, _ = fmt.Fprintf(stdout, "#compdef tinmind\n_tinmind() {\n  local -a cmds\n  cmds=(record replay list inspect export verify prune doctor completion version)\n  if (( CURRENT == 2 )); then\n    _describe 'command' cmds\n  fi\n}\ncompdef _tinmind tinmind\n")
+	case "fish":
+		_, _ = fmt.Fprintln(stdout, "# fish completion for tinmind\ncomplete -c tinmind -f")
+		for _, c := range strings.Fields(cmds) {
+			_, _ = fmt.Fprintf(stdout, "complete -c tinmind -n '__fish_use_subcommand' -a '%s'\n", c)
+		}
+	default:
+		return renderUsageErr(stderr, "TINMIND_INVALID_SHELL", fmt.Sprintf("unsupported shell %q (expected bash, zsh, or fish)", shellArg), "tinmind completion zsh", *asJSON, *showWhy)
+	}
+	return ux.ExitOK
+}
+
+func resolveTraceOrLatest(primaryDir, traceArg string, includeLegacy bool, fallback ...string) (*trace.TraceInfo, error) {
+	if strings.EqualFold(strings.TrimSpace(traceArg), "latest") {
+		var extras []string
+		if includeLegacy {
+			extras = fallback
+		}
+		traces, err := trace.ListTraces(primaryDir, extras...)
+		if err != nil {
+			return nil, err
+		}
+		if len(traces) == 0 {
+			return nil, fmt.Errorf("%w: latest", trace.ErrTraceNotFound)
+		}
+		copyInfo := traces[0]
+		return &copyInfo, nil
+	}
+	return trace.ResolveTrace(primaryDir, traceArg, fallback...)
+}
+
+func isInteractiveTTY(r io.Reader) bool {
+	f, ok := r.(*os.File)
+	if !ok || f == nil {
+		return false
+	}
+	return term.IsTerminal(int(f.Fd()))
+}
+
+func writeAtomicRootFile(root *os.Root, targetName string, data []byte) error {
+	tmpName := fmt.Sprintf("%s.tmp.%d.%d", targetName, os.Getpid(), time.Now().UnixNano())
+	f, err := root.OpenFile(tmpName, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+	if err != nil {
+		return err
+	}
+	_, wErr := f.Write(data)
+	cErr := f.Close()
+	if wErr != nil {
+		_ = root.Remove(tmpName)
+		return wErr
+	}
+	if cErr != nil {
+		_ = root.Remove(tmpName)
+		return cErr
+	}
+	if err := root.Rename(tmpName, targetName); err != nil {
+		_ = root.Remove(tmpName)
+		return err
+	}
+	return nil
+}
+
+func loadOrCreateWorkstationMLDSA87Key(baseDir string) (*mldsa.PrivateKey, error) {
+	if fi, lErr := os.Lstat(baseDir); lErr == nil {
+		if fi.Mode()&os.ModeSymlink != 0 {
+			return nil, fmt.Errorf("%w: %s", trace.ErrSymlinkRefused, baseDir)
+		}
+		if !fi.IsDir() {
+			return nil, fmt.Errorf("%w: %s is not a directory", trace.ErrUnsafeTraceDir, baseDir)
+		}
+	} else if !os.IsNotExist(lErr) {
+		return nil, lErr
+	}
+	if err := os.MkdirAll(baseDir, 0o700); err != nil {
+		return nil, err
+	}
+	root, err := os.OpenRoot(baseDir)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = root.Close() }()
+
+	var priv *mldsa.PrivateKey
+	lockErr := withExclusiveLock(root, "mldsa87.key.lock", func() error {
+		fi, lErr := root.Lstat("mldsa87.key")
+		if lErr == nil {
+			if fi.Mode()&os.ModeSymlink != 0 || !fi.Mode().IsRegular() {
+				return fmt.Errorf("%w: %s", trace.ErrSymlinkRefused, filepath.Join(baseDir, "mldsa87.key"))
+			}
+			f, oErr := root.Open("mldsa87.key")
+			if oErr != nil {
+				return oErr
+			}
+			seed, rErr := io.ReadAll(io.LimitReader(f, mldsa.PrivateKeySize+1))
+			_ = f.Close()
+			if rErr != nil {
+				return fmt.Errorf("read workstation ML-DSA-87 key: %w", rErr)
+			}
+			if len(seed) != mldsa.PrivateKeySize {
+				return fmt.Errorf("corrupt workstation ML-DSA-87 key %s: invalid length %d (want %d)", filepath.Join(baseDir, "mldsa87.key"), len(seed), mldsa.PrivateKeySize)
+			}
+			k, kErr := mldsa.NewPrivateKey(mldsa.MLDSA87(), seed)
+			if kErr != nil {
+				return fmt.Errorf("invalid workstation ML-DSA-87 key %s: %w", filepath.Join(baseDir, "mldsa87.key"), kErr)
+			}
+			priv = k
+			return nil
+		}
+		if !os.IsNotExist(lErr) {
+			return lErr
+		}
+
+		var seed [mldsa.PrivateKeySize]byte
+		if _, err := rand.Read(seed[:]); err != nil {
+			return err
+		}
+		k, err := mldsa.NewPrivateKey(mldsa.MLDSA87(), seed[:])
+		if err != nil {
+			return err
+		}
+		if err := writeAtomicRootFile(root, "mldsa87.key", k.Bytes()); err != nil {
+			return err
+		}
+		if err := writeAtomicRootFile(root, "mldsa87.pub", k.PublicKey().Bytes()); err != nil {
+			return err
+		}
+		priv = k
+		return nil
+	})
+	if lockErr != nil {
+		return nil, lockErr
+	}
+	return priv, nil
+}
+
+func saveTraceReceiptSidecar(traceDir, traceID string, env *receipt.DSSEEnvelope) error {
+	if env == nil || strings.TrimSpace(traceID) == "" {
+		return nil
+	}
+	if err := trace.EnsureSafeTraceDir(traceDir); err != nil {
+		return err
+	}
+	root, err := os.OpenRoot(traceDir)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = root.Close() }()
+	fname := traceID + ".receipt.dsse.json"
+	if fi, lErr := root.Lstat(fname); lErr == nil && fi.Mode()&os.ModeSymlink != 0 {
+		return fmt.Errorf("%w: %s", trace.ErrSymlinkRefused, filepath.Join(traceDir, fname))
+	}
+	data, err := json.MarshalIndent(env, "", "  ")
+	if err != nil {
+		return err
+	}
+	f, err := root.OpenFile(fname, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o600)
+	if err != nil {
+		return err
+	}
+	_, wErr := f.Write(append(data, '\n'))
+	cErr := f.Close()
+	if wErr != nil {
+		return wErr
+	}
+	return cErr
+}
+
+func readRegularLimited(path string, maxBytes int64) ([]byte, error) {
+	parent := filepath.Dir(path)
+	pfi, err := os.Lstat(parent)
+	if err != nil {
+		return nil, err
+	}
+	if pfi.Mode()&os.ModeSymlink != 0 {
+		return nil, fmt.Errorf("%w: %s", trace.ErrSymlinkRefused, parent)
+	}
+	if !pfi.IsDir() {
+		return nil, fmt.Errorf("%s is not a directory", parent)
+	}
+	fi, err := os.Lstat(path)
+	if err != nil {
+		return nil, err
+	}
+	if fi.Mode()&os.ModeSymlink != 0 {
+		return nil, fmt.Errorf("%w: %s", trace.ErrSymlinkRefused, path)
+	}
+	if !fi.Mode().IsRegular() {
+		return nil, fmt.Errorf("%s is not a regular file", path)
+	}
+	root, err := os.OpenRoot(parent)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = root.Close() }()
+	f, err := root.Open(filepath.Base(path))
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = f.Close() }()
+	sfi, err := f.Stat()
+	if err != nil {
+		return nil, err
+	}
+	if !sfi.Mode().IsRegular() {
+		return nil, fmt.Errorf("%s is not a regular file", path)
+	}
+	data, err := io.ReadAll(io.LimitReader(f, maxBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(data)) > maxBytes {
+		return nil, fmt.Errorf("file %s exceeds %d byte cap", path, maxBytes)
+	}
+	return data, nil
+}
+
+func loadMLDSA87PublicKey(path string) (*mldsa.PublicKey, error) {
+	raw, err := readRegularLimited(path, 32*1024)
+	if err != nil {
+		return nil, err
+	}
+	trimmed := strings.TrimSpace(string(raw))
+	if pub, err := mldsa.NewPublicKey(mldsa.MLDSA87(), raw); err == nil {
+		return pub, nil
+	}
+	if dec, hErr := hex.DecodeString(trimmed); hErr == nil {
+		if pub, err := mldsa.NewPublicKey(mldsa.MLDSA87(), dec); err == nil {
+			return pub, nil
+		}
+	}
+	if dec, bErr := base64.StdEncoding.DecodeString(trimmed); bErr == nil {
+		if pub, err := mldsa.NewPublicKey(mldsa.MLDSA87(), dec); err == nil {
+			return pub, nil
+		}
+	}
+	return nil, errors.New("unsupported or corrupt ML-DSA-87 public key encoding")
+}
+
+func hashTraceSHA512(info *trace.TraceInfo) (string, error) {
+	fiDir, err := os.Lstat(info.Dir)
+	if err != nil {
+		return "", err
+	}
+	if fiDir.Mode()&os.ModeSymlink != 0 {
+		return "", fmt.Errorf("%w: %s", trace.ErrSymlinkRefused, info.Dir)
+	}
+	root, err := os.OpenRoot(info.Dir)
+	if err != nil {
+		return "", err
+	}
+	defer func() { _ = root.Close() }()
+	fi, err := root.Lstat(info.Filename)
+	if err != nil {
+		return "", err
+	}
+	if fi.Mode()&os.ModeSymlink != 0 {
+		return "", fmt.Errorf("%w: %s", trace.ErrSymlinkRefused, info.Path)
+	}
+	if !fi.Mode().IsRegular() {
+		return "", fmt.Errorf("trace %q is not a regular file", info.Path)
+	}
+	f, err := root.Open(info.Filename)
+	if err != nil {
+		return "", err
+	}
+	defer func() { _ = f.Close() }()
+	h := sha512.New()
+	if _, err := io.Copy(h, f); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(h.Sum(nil)), nil
 }
 
 func resolvePrimaryDir(override string) (string, error) {

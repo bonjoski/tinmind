@@ -668,16 +668,27 @@ func ExportForCoppermind(info *TraceInfo, out io.Writer) (int64, int, error) {
 
 // PruneResult summarizes a FIFO retention & quota sweep.
 type PruneResult struct {
-	RemovedFiles int   `json:"removed_files"`
-	FreedBytes   int64 `json:"freed_bytes"`
-	KeptFiles    int   `json:"kept_files"`
-	RemainingB   int64 `json:"remaining_bytes"`
-	SkippedLock  bool  `json:"skipped_lock,omitempty"`
+	DryRun       bool     `json:"dry_run,omitempty"`
+	RemovedFiles int      `json:"removed_files"`
+	FreedBytes   int64    `json:"freed_bytes"`
+	KeptFiles    int      `json:"kept_files"`
+	RemainingB   int64    `json:"remaining_bytes"`
+	SkippedLock  bool     `json:"skipped_lock,omitempty"`
+	CandidateIDs []string `json:"candidate_ids,omitempty"`
 }
 
 // Prune enforces the rolling retention TTL (7 days default) and total byte quota (500 MiB default)
 // inside traceDir using non-blocking flock + os.OpenRoot (never follows symlinks).
 func Prune(traceDir string, maxBytes int64, maxAge time.Duration) (*PruneResult, error) {
+	return pruneWithOptions(traceDir, maxBytes, maxAge, false)
+}
+
+// PruneDryRun previews eligible deletions and reclaimable bytes without mutating traceDir.
+func PruneDryRun(traceDir string, maxBytes int64, maxAge time.Duration) (*PruneResult, error) {
+	return pruneWithOptions(traceDir, maxBytes, maxAge, true)
+}
+
+func pruneWithOptions(traceDir string, maxBytes int64, maxAge time.Duration, dryRun bool) (*PruneResult, error) {
 	if maxBytes <= 0 {
 		maxBytes = DefaultQuotaBytes
 	}
@@ -685,9 +696,13 @@ func Prune(traceDir string, maxBytes int64, maxAge time.Duration) (*PruneResult,
 		maxAge = DefaultRetention
 	}
 	if _, err := os.Lstat(traceDir); os.IsNotExist(err) {
-		return &PruneResult{}, nil
+		return &PruneResult{DryRun: dryRun}, nil
 	}
-	if err := EnsureSafeTraceDir(traceDir); err != nil {
+	if dryRun {
+		if _, err := VerifySafeTraceDirReadOnly(traceDir); err != nil {
+			return nil, err
+		}
+	} else if err := EnsureSafeTraceDir(traceDir); err != nil {
 		return nil, err
 	}
 
@@ -697,29 +712,31 @@ func Prune(traceDir string, maxBytes int64, maxAge time.Duration) (*PruneResult,
 	}
 	defer func() { _ = root.Close() }()
 
-	// Non-blocking lock so N=8 parallel subagents never contend on pruning.
-	// Retry transient ENOENT from concurrent Darwin APFS openat(O_CREAT|O_NOFOLLOW) races.
-	var lockFile *os.File
-	for attempt := 0; attempt < 5; attempt++ {
-		lockFile, err = root.OpenFile(".prune.lock", os.O_CREATE|os.O_RDWR, 0o600)
-		if err == nil || !errors.Is(err, os.ErrNotExist) {
-			break
+	if !dryRun {
+		// Non-blocking lock so N=8 parallel subagents never contend on pruning.
+		// Retry transient ENOENT from concurrent Darwin APFS openat(O_CREAT|O_NOFOLLOW) races.
+		var lockFile *os.File
+		for attempt := 0; attempt < 5; attempt++ {
+			lockFile, err = root.OpenFile(".prune.lock", os.O_CREATE|os.O_RDWR, 0o600)
+			if err == nil || !errors.Is(err, os.ErrNotExist) {
+				break
+			}
+			runtime.Gosched()
 		}
-		runtime.Gosched()
-	}
-	if err != nil {
-		return nil, err
-	}
-	defer func() { _ = lockFile.Close() }()
+		if err != nil {
+			return nil, err
+		}
+		defer func() { _ = lockFile.Close() }()
 
-	acquired, err := tryNonBlockingLock(lockFile)
-	if err != nil {
-		return nil, err
+		acquired, err := tryNonBlockingLock(lockFile)
+		if err != nil {
+			return nil, err
+		}
+		if !acquired {
+			return &PruneResult{SkippedLock: true}, nil
+		}
+		defer unlockFile(lockFile)
 	}
-	if !acquired {
-		return &PruneResult{SkippedLock: true}, nil
-	}
-	defer unlockFile(lockFile)
 
 	entries, err := os.ReadDir(traceDir)
 	if err != nil {
@@ -753,14 +770,21 @@ func Prune(traceDir string, maxBytes int64, maxAge time.Duration) (*PruneResult,
 	})
 
 	cutoff := time.Now().Add(-maxAge)
-	res := &PruneResult{}
+	res := &PruneResult{DryRun: dryRun}
 	var kept []candidate
 	var totalBytes int64
 
 	// Pass 1: Evict expired files older than maxAge.
 	for _, f := range files {
 		if f.modTime.Before(cutoff) {
+			if dryRun {
+				res.CandidateIDs = append(res.CandidateIDs, NormalizeID(f.name))
+				res.RemovedFiles++
+				res.FreedBytes += f.size
+				continue
+			}
 			if err := root.Remove(f.name); err == nil {
+				res.CandidateIDs = append(res.CandidateIDs, NormalizeID(f.name))
 				res.RemovedFiles++
 				res.FreedBytes += f.size
 				continue
@@ -775,7 +799,15 @@ func Prune(traceDir string, maxBytes int64, maxAge time.Duration) (*PruneResult,
 	for totalBytes > maxBytes && idx < len(kept) {
 		f := kept[idx]
 		idx++
+		if dryRun {
+			res.CandidateIDs = append(res.CandidateIDs, NormalizeID(f.name))
+			res.RemovedFiles++
+			res.FreedBytes += f.size
+			totalBytes -= f.size
+			continue
+		}
 		if err := root.Remove(f.name); err == nil {
+			res.CandidateIDs = append(res.CandidateIDs, NormalizeID(f.name))
 			res.RemovedFiles++
 			res.FreedBytes += f.size
 			totalBytes -= f.size

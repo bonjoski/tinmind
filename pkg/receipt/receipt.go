@@ -242,27 +242,33 @@ func Emit(summary trace.Summary, opts EmitOptions) (string, *DSSEEnvelope, error
 
 // Verify checks the ML-DSA-87 DSSE signature on env against pub (CNSA 2.0 fail-closed).
 func Verify(env *DSSEEnvelope, pub *mldsa.PublicKey) (*Statement, error) {
+	stmt, _, err := VerifyWithKeyID(env, pub)
+	return stmt, err
+}
+
+// VerifyWithKeyID checks the ML-DSA-87 DSSE signature on env against pub and returns the verified KeyID.
+func VerifyWithKeyID(env *DSSEEnvelope, pub *mldsa.PublicKey) (*Statement, string, error) {
 	if env == nil || len(env.Signatures) == 0 {
-		return nil, errors.New("empty DSSE envelope")
+		return nil, "", errors.New("empty DSSE envelope")
 	}
 	if len(env.Signatures) > maxEnvelopeSignatures {
-		return nil, fmt.Errorf("too many DSSE signatures: %d (max %d)", len(env.Signatures), maxEnvelopeSignatures)
+		return nil, "", fmt.Errorf("too many DSSE signatures: %d (max %d)", len(env.Signatures), maxEnvelopeSignatures)
 	}
 	if env.PayloadType != DSSEPayloadType {
-		return nil, fmt.Errorf("unexpected DSSE payloadType %q (want %q)", env.PayloadType, DSSEPayloadType)
+		return nil, "", fmt.Errorf("unexpected DSSE payloadType %q (want %q)", env.PayloadType, DSSEPayloadType)
 	}
 	if len(env.Payload) == 0 || len(env.Payload) > maxEnvelopePayloadB64 {
-		return nil, fmt.Errorf("invalid DSSE payload size (%d bytes)", len(env.Payload))
+		return nil, "", fmt.Errorf("invalid DSSE payload size (%d bytes)", len(env.Payload))
 	}
 	if pub == nil {
-		return nil, errors.New("nil ML-DSA-87 public key")
+		return nil, "", errors.New("nil ML-DSA-87 public key")
 	}
 	if pub.Parameters() != mldsa.MLDSA87() {
-		return nil, fmt.Errorf("unsupported ML-DSA parameter set %v (CNSA 2.0 requires ML-DSA-87)", pub.Parameters())
+		return nil, "", fmt.Errorf("unsupported ML-DSA parameter set %v (CNSA 2.0 requires ML-DSA-87)", pub.Parameters())
 	}
 	payload, err := base64.StdEncoding.DecodeString(env.Payload)
 	if err != nil {
-		return nil, fmt.Errorf("decode payload: %w", err)
+		return nil, "", fmt.Errorf("decode payload: %w", err)
 	}
 	pae := dssePAE(env.PayloadType, payload)
 
@@ -283,21 +289,21 @@ func Verify(env *DSSEEnvelope, pub *mldsa.PublicKey) (*Statement, error) {
 		}
 	}
 	if !verified {
-		return nil, errors.New("DSSE signature verification failed")
+		return nil, "", errors.New("DSSE signature verification failed")
 	}
 
 	var stmt Statement
 	if err := json.Unmarshal(payload, &stmt); err != nil {
-		return nil, fmt.Errorf("unmarshal statement: %w", err)
+		return nil, "", fmt.Errorf("unmarshal statement: %w", err)
 	}
 	if stmt.Type != StatementTypeV1 || stmt.PredicateType != PredicateTypeV1 {
-		return nil, fmt.Errorf("unexpected statement type/predicateType (%q / %q)", stmt.Type, stmt.PredicateType)
+		return nil, "", fmt.Errorf("unexpected statement type/predicateType (%q / %q)", stmt.Type, stmt.PredicateType)
 	}
 	expectedKeyID := SPIFFESessionPrefix + stmt.Predicate.Session.SessionID
 	if !sessionIDRe.MatchString(stmt.Predicate.Session.SessionID) || verifiedKeyID != expectedKeyID {
-		return nil, fmt.Errorf("DSSE keyid %q does not match statement session %q", verifiedKeyID, expectedKeyID)
+		return nil, "", fmt.Errorf("DSSE keyid %q does not match statement session %q", verifiedKeyID, expectedKeyID)
 	}
-	return &stmt, nil
+	return &stmt, verifiedKeyID, nil
 }
 
 // dssePAE implements the standard DSSE Pre-Authentication Encoding.
