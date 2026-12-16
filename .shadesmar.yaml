@@ -1,0 +1,13 @@
+controls:
+  - match: writeAtomicRootFile
+    badge: fs_confinement
+  - match: chmodFileInRoot
+    badge: fs_confinement
+  - match: checkNoSymlinkIfExists
+    badge: fs_confinement
+  - match: redact.ScrubPTY
+    badge: secret_redaction
+  - match: redact.ScrubText
+    badge: secret_redaction
+  - match: redact.scrubSecrets
+    badge: secret_redaction
