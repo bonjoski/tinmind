@@ -61,6 +61,8 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		return cmdExport(rest, stdout, stderr)
 	case "verify":
 		return cmdVerify(rest, stdout, stderr)
+	case "debrief":
+		return cmdDebrief(rest, stdout, stderr)
 	case "prune":
 		return cmdPrune(rest, stdout, stderr)
 	case "doctor":
@@ -87,7 +89,7 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 			Code:           "TINMIND_UNKNOWN_COMMAND",
 			Summary:        fmt.Sprintf("unknown command %q", sub),
 			RemediationCmd: "tinmind --help",
-			WhyOneLiner:    "Supported commands: record, replay, list, inspect, export, verify, prune, doctor, completion, version.",
+			WhyOneLiner:    "Supported commands: record, replay, list, inspect, export, verify, debrief, prune, doctor, completion, version.",
 			ExitCode:       ux.ExitUsageErr,
 		}
 		_ = ff.Render(stderr, asJSON, showWhy)
@@ -105,6 +107,7 @@ Core Workflow:
   tinmind inspect <trace-id|latest> [flags]       Summarize events, exit codes, and security findings
   tinmind export <trace-id|latest> [-o <path|->]  Export clean <=16 MiB JSONL for coppermind (-o - for stdout)
   tinmind verify <trace-id|latest> [--json]       Verify BLPR-v1 DSSE ML-DSA-87 signature & SHA-512 digest
+  tinmind debrief [--last-session|--session <id>] Correlate compound security chains across traces & JSONL streams
 
 Maintenance & Diagnostics:
   tinmind prune [--dry-run] [--max-mb 500]        Enforce FIFO disk quota and retention window
@@ -1090,12 +1093,12 @@ func cmdCompletion(args []string, stdout, stderr io.Writer) int {
 	if strings.TrimSpace(shellArg) == "" {
 		return renderUsageErr(stderr, "TINMIND_MISSING_SHELL", "shell argument required (bash, zsh, or fish)", "tinmind completion zsh", *asJSON, *showWhy)
 	}
-	cmds := "record replay list inspect export verify prune doctor completion version"
+	cmds := "record replay list inspect export verify debrief prune doctor completion version"
 	switch strings.ToLower(strings.TrimSpace(shellArg)) {
 	case "bash":
 		_, _ = fmt.Fprintf(stdout, "# bash completion for tinmind\n_tinmind_completions() {\n  local cur=\"${COMP_WORDS[COMP_CWORD]}\"\n  if [[ ${COMP_CWORD} -eq 1 ]]; then\n    COMPREPLY=( $(compgen -W \"%s --help --version\" -- \"${cur}\") )\n    return 0\n  fi\n}\ncomplete -F _tinmind_completions tinmind\n", cmds)
 	case "zsh":
-		_, _ = fmt.Fprintf(stdout, "#compdef tinmind\n_tinmind() {\n  local -a cmds\n  cmds=(record replay list inspect export verify prune doctor completion version)\n  if (( CURRENT == 2 )); then\n    _describe 'command' cmds\n  fi\n}\ncompdef _tinmind tinmind\n")
+		_, _ = fmt.Fprintf(stdout, "#compdef tinmind\n_tinmind() {\n  local -a cmds\n  cmds=(record replay list inspect export verify debrief prune doctor completion version)\n  if (( CURRENT == 2 )); then\n    _describe 'command' cmds\n  fi\n}\ncompdef _tinmind tinmind\n")
 	case "fish":
 		_, _ = fmt.Fprintln(stdout, "# fish completion for tinmind\ncomplete -c tinmind -f")
 		for _, c := range strings.Fields(cmds) {

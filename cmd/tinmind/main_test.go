@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/bonjoski/tinmind/pkg/correlate"
 	"github.com/bonjoski/tinmind/pkg/trace"
 	"github.com/bonjoski/tinmind/pkg/ux"
 	"github.com/bonjoski/tinmind/pkg/version"
@@ -113,7 +114,7 @@ func TestCLI_RecordInspectReplayExportPruneDoctor(t *testing.T) {
 
 func TestCLI_HelpStdoutUnknownFlagsAndEnvJSON(t *testing.T) {
 	// Every subcommand --help must print to STDOUT and exit 0 with empty STDERR.
-	subcommands := []string{"record", "replay", "list", "inspect", "export", "verify", "prune", "doctor", "completion", "version"}
+	subcommands := []string{"record", "replay", "list", "inspect", "export", "verify", "debrief", "prune", "doctor", "completion", "version"}
 	for _, sub := range subcommands {
 		var stdout, stderr bytes.Buffer
 		code := run([]string{sub, "--help"}, nil, &stdout, &stderr)
@@ -468,5 +469,97 @@ func TestCLI_Wave6DoctorFixPruneDryRunVerifyAndCompletion(t *testing.T) {
 		if code := run([]string{"replay", "latest", "--step", "--json"}, devNull, &stdout, &stderr); code != ux.ExitUsageErr || !strings.Contains(stderr.String(), "TINMIND_NON_TTY_STEP") {
 			t.Errorf("expected /dev/null --step ExitUsageErr TINMIND_NON_TTY_STEP, got %d stderr=%q", code, stderr.String())
 		}
+	}
+}
+
+func TestCLI_DebriefCorrelateAndErrors(t *testing.T) {
+	dir := t.TempDir()
+	base := time.Date(2026, 12, 16, 16, 0, 0, 0, time.UTC)
+
+	// Write a trace recording a TLS failure in Tinmind trace + a file write in --event-stream.
+	tw, err := trace.NewWriter(trace.WriterOptions{
+		TraceDir: dir,
+		TraceID:  "tm-debrief-01",
+		Format:   trace.FormatJSONL,
+	})
+	if err != nil {
+		t.Fatalf("NewWriter: %v", err)
+	}
+	exitOne := 1
+	_ = tw.WriteEvent(trace.Event{
+		TS:       base,
+		Type:     trace.TypeCmdExit,
+		Command:  "go test ./...",
+		ExitCode: &exitOne,
+		Stderr:   "x509: certificate signed by unknown authority",
+	})
+	if _, _, err := tw.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+
+	streamPath := filepath.Join(t.TempDir(), "airlock.jsonl")
+	streamLine := `{"session_id":"tm-debrief-01","seq":2,"timestamp":"2026-12-16T16:02:00Z","source":"airlock","kind":"file_write","file_path":"client.go","summary":"InsecureSkipVerify: true"}` + "\n"
+	if err := os.WriteFile(streamPath, []byte(streamLine), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	outFile := filepath.Join(t.TempDir(), "debrief.json")
+	var stdout, stderr bytes.Buffer
+	code := run([]string{
+		"debrief",
+		"--session", "tm-debrief-01",
+		"--trace-dir", dir,
+		"--event-stream", streamPath,
+		"--window", "15m",
+		"-o", outFile,
+		"--json",
+	}, nil, &stdout, &stderr)
+	if code != ux.ExitOK {
+		t.Fatalf("debrief exit=%d stderr=%q", code, stderr.String())
+	}
+
+	var rep correlate.DebriefReport
+	if err := json.Unmarshal(stdout.Bytes(), &rep); err != nil {
+		t.Fatalf("unmarshal DebriefReport: %v (%s)", err, stdout.String())
+	}
+	if rep.Clean || len(rep.Findings) != 1 || rep.Findings[0].RuleID != correlate.RuleDefenseDowngrade {
+		t.Fatalf("expected TM-CHAIN-DOWNGRADE finding, got %+v", rep)
+	}
+	fi, err := os.Stat(outFile)
+	if err != nil || fi.Mode().Perm() != 0o600 {
+		t.Fatalf("expected mode 0600 debrief report file, err=%v mode=%v", err, fi)
+	}
+
+	// --last-session human output with --why
+	stdout.Reset()
+	stderr.Reset()
+	code = run([]string{"debrief", "--last-session", "--trace-dir", dir, "--event-stream", streamPath, "--why"}, nil, &stdout, &stderr)
+	if code != ux.ExitOK || !strings.Contains(stdout.String(), "TM-CHAIN-DOWNGRADE") || !strings.Contains(stdout.String(), "chain_id=") {
+		t.Fatalf("expected human debrief output with --why, code=%d out=%q err=%q", code, stdout.String(), stderr.String())
+	}
+
+	// Conflicting flags fail closed with ExitUsageErr
+	stdout.Reset()
+	stderr.Reset()
+	if code := run([]string{"debrief", "--last-session", "--session", "tm-debrief-01", "--json"}, nil, &stdout, &stderr); code != ux.ExitUsageErr {
+		t.Fatalf("expected ExitUsageErr on conflicting flags, got %d", code)
+	}
+
+	// Malformed --event-stream fails closed with ExitPolicyDeny (10)
+	badStream := filepath.Join(t.TempDir(), "bad.jsonl")
+	_ = os.WriteFile(badStream, []byte("{bad\n"), 0o600)
+	stdout.Reset()
+	stderr.Reset()
+	if code := run([]string{"debrief", "--event-stream", badStream, "--json"}, nil, &stdout, &stderr); code != ux.ExitPolicyDeny {
+		t.Fatalf("expected ExitPolicyDeny (10) on malformed stream, got %d (err=%q)", code, stderr.String())
+	}
+
+	// Symlinked --event-stream fails closed with ExitSecurityErr (126)
+	symStream := filepath.Join(t.TempDir(), "sym.jsonl")
+	_ = os.Symlink(streamPath, symStream)
+	stdout.Reset()
+	stderr.Reset()
+	if code := run([]string{"debrief", "--event-stream", symStream, "--json"}, nil, &stdout, &stderr); code != ux.ExitSecurityErr {
+		t.Fatalf("expected ExitSecurityErr (126) on symlink stream, got %d (err=%q)", code, stderr.String())
 	}
 }
