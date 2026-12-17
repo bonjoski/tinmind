@@ -19,6 +19,7 @@ import (
 	"runtime/debug"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/bonjoski/tinmind/pkg/ptyrec"
@@ -1137,17 +1138,24 @@ func isInteractiveTTY(r io.Reader) bool {
 	return term.IsTerminal(int(f.Fd()))
 }
 
+var atomicTmpSeq atomic.Uint64
+
 func writeAtomicRootFile(root *os.Root, targetName string, data []byte) error {
-	tmpName := fmt.Sprintf("%s.tmp.%d.%d", targetName, os.Getpid(), time.Now().UnixNano())
+	tmpName := fmt.Sprintf("%s.tmp.%d.%d.%d", targetName, os.Getpid(), time.Now().UnixNano(), atomicTmpSeq.Add(1))
 	f, err := root.OpenFile(tmpName, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
 	if err != nil {
 		return err
 	}
 	_, wErr := f.Write(data)
+	chErr := f.Chmod(0o600)
 	cErr := f.Close()
 	if wErr != nil {
 		_ = root.Remove(tmpName)
 		return wErr
+	}
+	if chErr != nil {
+		_ = root.Remove(tmpName)
+		return chErr
 	}
 	if cErr != nil {
 		_ = root.Remove(tmpName)

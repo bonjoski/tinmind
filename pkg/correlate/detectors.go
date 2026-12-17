@@ -180,7 +180,7 @@ func forEachWindowPair(
 					continue
 				}
 				if !withinWindow(e1, sessEvents[j], i, j, window, maxEvents) {
-					if !e1.Timestamp.IsZero() && !sessEvents[j].Timestamp.IsZero() && sessEvents[j].Timestamp.Sub(e1.Timestamp) > window {
+					if (j-i) > maxEvents && !e1.Timestamp.IsZero() && !sessEvents[j].Timestamp.IsZero() && sessEvents[j].Timestamp.Sub(e1.Timestamp) > window {
 						break
 					}
 					continue
@@ -331,7 +331,7 @@ func isSecretAccessEvent(ev EventRecord) bool {
 	if ev.Kind != EventKindToolCall && ev.Kind != EventKindPTYOutput {
 		return false
 	}
-	if ev.SecretFingerprint != "" {
+	if ev.SecretFingerprint != "" || len(ev.SecretFingerprints) > 0 {
 		return true
 	}
 	if strings.Contains(ev.Source, "locksmith") {
@@ -344,10 +344,39 @@ func isSecretAccessEvent(ev EventRecord) bool {
 	return false
 }
 
+func collectFingerprints(ev EventRecord) []string {
+	if ev.SecretFingerprint == "" && len(ev.SecretFingerprints) == 0 {
+		return nil
+	}
+	seen := make(map[string]struct{}, 1+len(ev.SecretFingerprints))
+	var out []string
+	if ev.SecretFingerprint != "" {
+		seen[ev.SecretFingerprint] = struct{}{}
+		out = append(out, ev.SecretFingerprint)
+	}
+	for _, fp := range ev.SecretFingerprints {
+		if fp == "" {
+			continue
+		}
+		if _, ok := seen[fp]; ok {
+			continue
+		}
+		seen[fp] = struct{}{}
+		out = append(out, fp)
+	}
+	return out
+}
+
 func matchSecretLeak(access, output EventRecord) (bool, string) {
-	if access.SecretFingerprint != "" && output.SecretFingerprint != "" {
-		if subtle.ConstantTimeCompare([]byte(access.SecretFingerprint), []byte(output.SecretFingerprint)) == 1 {
-			return true, "salted_hmac_sha512_fingerprint_match"
+	accessFPs := collectFingerprints(access)
+	outputFPs := collectFingerprints(output)
+	if len(accessFPs) > 0 && len(outputFPs) > 0 {
+		for _, afp := range accessFPs {
+			for _, ofp := range outputFPs {
+				if subtle.ConstantTimeCompare([]byte(afp), []byte(ofp)) == 1 {
+					return true, "salted_hmac_sha512_fingerprint_match"
+				}
+			}
 		}
 		// Distinct non-empty cryptographic fingerprints prove distinct credentials.
 		return false, ""

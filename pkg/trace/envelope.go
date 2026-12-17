@@ -79,6 +79,10 @@ type Event struct {
 
 	// Ring-buffer overflow / recording diagnostics on session_end
 	DroppedChunks uint64 `json:"dropped_chunks,omitempty"`
+
+	// Salted HMAC-SHA512 secret fingerprint prefix(es) computed in-memory before redaction (never plaintext).
+	SecretFingerprint  string   `json:"secret_fingerprint,omitempty"`
+	SecretFingerprints []string `json:"secret_fingerprints,omitempty"`
 }
 
 // TraceInfo describes a stored trace file discovered in a trace directory.

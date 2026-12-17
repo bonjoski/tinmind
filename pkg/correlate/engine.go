@@ -2,6 +2,7 @@ package correlate
 
 import (
 	"context"
+	"crypto/rand"
 	"fmt"
 	"sort"
 	"time"
@@ -11,14 +12,16 @@ import (
 type EngineOptions struct {
 	Window          time.Duration
 	MaxWindowEvents int
+	SessionSalt     []byte
 	ExtraDetectors  []ChainDetector
 }
 
 // Engine runs deterministic ChainDetectors over normalized EventRecord slices.
 type Engine struct {
-	window    time.Duration
-	maxEvents int
-	detectors []ChainDetector
+	window      time.Duration
+	maxEvents   int
+	sessionSalt []byte
+	detectors   []ChainDetector
 }
 
 // NewEngine constructs a correlation Engine with all 3 built-in detectors registered.
@@ -43,9 +46,10 @@ func NewEngine(opts EngineOptions) (*Engine, error) {
 	detectors = append(detectors, opts.ExtraDetectors...)
 
 	return &Engine{
-		window:    w,
-		maxEvents: maxEv,
-		detectors: detectors,
+		window:      w,
+		maxEvents:   maxEv,
+		sessionSalt: append([]byte(nil), opts.SessionSalt...),
+		detectors:   detectors,
 	}, nil
 }
 
@@ -61,6 +65,16 @@ func (e *Engine) Analyze(ctx context.Context, sessionID, tracePath string, event
 		return nil, err
 	}
 
+	salt := e.sessionSalt
+	if len(salt) == 0 {
+		ephemeral := make([]byte, 32)
+		if _, err := rand.Read(ephemeral); err != nil {
+			return nil, fmt.Errorf("generate correlation salt: %w", err)
+		}
+		defer clear(ephemeral)
+		salt = ephemeral
+	}
+
 	fallbackSessionID := sessionID
 	reportSessionID := sessionID
 	normalized := make([]EventRecord, len(events))
@@ -69,7 +83,7 @@ func (e *Engine) Analyze(ctx context.Context, sessionID, tracePath string, event
 		if ev.SessionID == "" && fallbackSessionID != "" {
 			ev.SessionID = fallbackSessionID
 		}
-		norm := NormalizeEventRecord(ev, uint64(i+1))
+		norm := NormalizeEventRecordWithSalt(ev, uint64(i+1), salt)
 		normalized[i] = norm
 		if norm.Source != "" {
 			sourceSet[norm.Source] = struct{}{}

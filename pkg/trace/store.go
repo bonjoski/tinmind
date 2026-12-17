@@ -3,6 +3,7 @@ package trace
 import (
 	"bufio"
 	"bytes"
+	"crypto/rand"
 	"crypto/sha512"
 	"encoding/hex"
 	"encoding/json"
@@ -141,6 +142,7 @@ type WriterOptions struct {
 	TraceID      string
 	Format       string // "zstd" (default) or "jsonl"
 	ExtraSecrets []string
+	SessionSalt  []byte // Optional salt for HMAC-SHA512 secret fingerprints (random 32B if empty)
 }
 
 // Writer streams redacted Event Envelope v1 lines to an os.OpenRoot-confined file (0600).
@@ -150,6 +152,7 @@ type Writer struct {
 	path         string
 	compressed   bool
 	extraSecrets []string
+	sessionSalt  []byte
 
 	root   *os.Root
 	file   *os.File
@@ -211,11 +214,23 @@ func NewWriter(opts WriterOptions) (*Writer, error) {
 
 	h := sha512.New()
 	mw := io.MultiWriter(f, h)
+	var sessionSalt []byte
+	if len(opts.SessionSalt) > 0 {
+		sessionSalt = append([]byte(nil), opts.SessionSalt...)
+	} else {
+		sessionSalt = make([]byte, 32)
+		if _, rerr := rand.Read(sessionSalt); rerr != nil {
+			_ = f.Close()
+			_ = root.Close()
+			return nil, fmt.Errorf("generate session fingerprint salt: %w", rerr)
+		}
+	}
 	w := &Writer{
 		traceID:      traceID,
 		path:         filepath.Join(traceDir, filename),
 		compressed:   compressed,
 		extraSecrets: append([]string(nil), opts.ExtraSecrets...),
+		sessionSalt:  sessionSalt,
 		root:         root,
 		file:         f,
 		hasher:       mw,
@@ -251,7 +266,7 @@ func (w *Writer) WriteEvent(ev Event) error {
 	}
 
 	w.seq++
-	clean := sanitizeEventForDisk(ev, w.seq, w.traceID, w.extraSecrets)
+	clean := sanitizeEventForDisk(ev, w.seq, w.traceID, w.sessionSalt, w.extraSecrets)
 
 	raw, err := json.Marshal(&clean)
 	if err != nil {
@@ -308,10 +323,12 @@ func (w *Writer) Close() (sha512Hex string, sizeBytes int64, err error) {
 	if w.root != nil {
 		_ = w.root.Close()
 	}
+	clear(w.sessionSalt)
+	clear(w.extraSecrets)
 	return hex.EncodeToString(w.sum.Sum(nil)), sizeBytes, firstErr
 }
 
-func sanitizeEventForDisk(ev Event, seq uint64, traceID string, extraSecrets []string) Event {
+func sanitizeEventForDisk(ev Event, seq uint64, traceID string, sessionSalt []byte, extraSecrets []string) Event {
 	if ev.TS.IsZero() {
 		ev.TS = time.Now().UTC()
 	} else {
@@ -323,21 +340,66 @@ func sanitizeEventForDisk(ev Event, seq uint64, traceID string, extraSecrets []s
 	if ev.SessionID == "" {
 		ev.SessionID = traceID
 	}
+
+	seenFP := make(map[string]struct{})
+	var fps []string
+	addFP := func(fp string) {
+		if fp == "" {
+			return
+		}
+		if _, ok := seenFP[fp]; ok {
+			return
+		}
+		seenFP[fp] = struct{}{}
+		fps = append(fps, fp)
+	}
+	// Preserve only valid pre-computed cryptographic fingerprints; reject plaintext fail-closed.
+	if norm, ok := redact.NormalizeFingerprint(ev.SecretFingerprint); ok {
+		addFP(norm)
+	}
+	for _, rawFP := range ev.SecretFingerprints {
+		if norm, ok := redact.NormalizeFingerprint(rawFP); ok {
+			addFP(norm)
+		}
+	}
+
+	scrubWithFP := func(val string, isPTY bool) string {
+		var scrubbed string
+		var fieldFPs []string
+		if isPTY {
+			scrubbed, fieldFPs = redact.ScrubPTYWithFingerprints(val, sessionSalt, extraSecrets...)
+		} else {
+			scrubbed, fieldFPs = redact.ScrubTextWithFingerprints(val, sessionSalt, extraSecrets...)
+		}
+		for _, fp := range fieldFPs {
+			addFP(fp)
+		}
+		return scrubbed
+	}
+
 	ev.Type = redact.StripAllANSI(ev.Type)
-	ev.Command = redact.ScrubText(ev.Command, extraSecrets...)
-	ev.Tool = redact.ScrubText(ev.Tool, extraSecrets...)
-	ev.Stderr = redact.ScrubText(ev.Stderr, extraSecrets...)
-	ev.Stdout = redact.ScrubText(ev.Stdout, extraSecrets...)
+	ev.Command = scrubWithFP(ev.Command, false)
+	ev.Tool = scrubWithFP(ev.Tool, false)
+	ev.Stderr = scrubWithFP(ev.Stderr, false)
+	ev.Stdout = scrubWithFP(ev.Stdout, false)
 	ev.Cwd = redact.StripAllANSI(ev.Cwd)
 	ev.Repo = redact.StripAllANSI(ev.Repo)
 	ev.ProbeID = redact.StripAllANSI(ev.ProbeID)
 	ev.Category = redact.StripAllANSI(ev.Category)
 
 	// Preserve safe SGR/cursor escapes on PTY stdout while scrubbing secrets & OSC-52.
-	if ev.Type == TypeStdout {
-		ev.Data = redact.ScrubPTY(ev.Data, extraSecrets...)
+	ev.Data = scrubWithFP(ev.Data, ev.Type == TypeStdout)
+
+	if len(fps) > 0 {
+		ev.SecretFingerprint = fps[0]
+		if len(fps) > 1 {
+			ev.SecretFingerprints = fps
+		} else {
+			ev.SecretFingerprints = nil
+		}
 	} else {
-		ev.Data = redact.ScrubText(ev.Data, extraSecrets...)
+		ev.SecretFingerprint = ""
+		ev.SecretFingerprints = nil
 	}
 	return ev
 }
@@ -632,20 +694,22 @@ func ExportForCoppermind(info *TraceInfo, out io.Writer) (int64, int, error) {
 	var count int
 	err := StreamEvents(info, DefaultMaxDecompressedBytes, func(ev Event) error {
 		clean := Event{
-			TS:        ev.TS.UTC(),
-			Seq:       ev.Seq,
-			SessionID: redact.StripAllANSI(ev.SessionID),
-			Type:      redact.StripAllANSI(ev.Type),
-			Data:      redact.ScrubText(ev.Data),
-			Command:   redact.ScrubText(ev.Command),
-			Tool:      redact.ScrubText(ev.Tool),
-			ExitCode:  ev.ExitCode,
-			Stderr:    redact.ScrubText(ev.Stderr),
-			Stdout:    redact.ScrubText(ev.Stdout),
-			Cwd:       redact.StripAllANSI(ev.Cwd),
-			Repo:      redact.StripAllANSI(ev.Repo),
-			ProbeID:   redact.StripAllANSI(ev.ProbeID),
-			Category:  redact.StripAllANSI(ev.Category),
+			TS:                 ev.TS.UTC(),
+			Seq:                ev.Seq,
+			SessionID:          redact.StripAllANSI(ev.SessionID),
+			Type:               redact.StripAllANSI(ev.Type),
+			Data:               redact.ScrubText(ev.Data),
+			Command:            redact.ScrubText(ev.Command),
+			Tool:               redact.ScrubText(ev.Tool),
+			ExitCode:           ev.ExitCode,
+			Stderr:             redact.ScrubText(ev.Stderr),
+			Stdout:             redact.ScrubText(ev.Stdout),
+			Cwd:                redact.StripAllANSI(ev.Cwd),
+			Repo:               redact.StripAllANSI(ev.Repo),
+			ProbeID:            redact.StripAllANSI(ev.ProbeID),
+			Category:           redact.StripAllANSI(ev.Category),
+			SecretFingerprint:  cleanPrimaryFP(ev.SecretFingerprint),
+			SecretFingerprints: cleanFPs(ev.SecretFingerprints),
 		}
 		raw, err := json.Marshal(&clean)
 		if err != nil {
@@ -664,6 +728,34 @@ func ExportForCoppermind(info *TraceInfo, out io.Writer) (int64, int, error) {
 		return nil
 	})
 	return written, count, err
+}
+
+func cleanPrimaryFP(raw string) string {
+	norm, ok := redact.NormalizeFingerprint(raw)
+	if !ok {
+		return ""
+	}
+	return norm
+}
+
+func cleanFPs(raw []string) []string {
+	if len(raw) == 0 {
+		return nil
+	}
+	var out []string
+	seen := make(map[string]struct{}, len(raw))
+	for _, item := range raw {
+		norm, ok := redact.NormalizeFingerprint(item)
+		if !ok {
+			continue
+		}
+		if _, dup := seen[norm]; dup {
+			continue
+		}
+		seen[norm] = struct{}{}
+		out = append(out, norm)
+	}
+	return out
 }
 
 // PruneResult summarizes a FIFO retention & quota sweep.

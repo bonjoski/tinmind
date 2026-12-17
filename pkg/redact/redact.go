@@ -1,14 +1,22 @@
 package redact
 
 import (
+	"crypto/hmac"
+	"crypto/sha512"
+	"encoding/hex"
 	"math"
 	"regexp"
 	"strings"
 	"unicode"
 )
 
-// Placeholder replaces detected secrets before any byte is persisted to disk.
-const Placeholder = "[REDACTED_SECRET]"
+const (
+	// Placeholder replaces detected secrets before any byte is persisted to disk.
+	Placeholder = "[REDACTED_SECRET]"
+
+	// FingerprintPrefix identifies salted HMAC-SHA512 16-byte secret fingerprint prefixes.
+	FingerprintPrefix = "hmac-sha512:"
+)
 
 const (
 	// DefaultEntropyThreshold sets the >4.2 bits/char Shannon entropy secret threshold.
@@ -43,55 +51,181 @@ var (
 		regexp.MustCompile(`(?i)\b((?:openai|anthropic|gemini|aws|stripe|github|gitlab|slack|npm|pypi|api|auth|client|secret|private|access|database|db)_(?:api_)?(?:key|token|secret|password|passwd|url))\s*[:=]\s*["']?([A-Za-z0-9._~+/:@=-]{12,})["']?`),
 	}
 
-	hexOnlyRe = regexp.MustCompile(`^[0-9a-fA-F]+$`)
+	hexOnlyRe     = regexp.MustCompile(`^[0-9a-fA-F]+$`)
+	fingerprintRe = regexp.MustCompile(`^(?:hmac-sha512:|sha512:)[a-f0-9]{32,128}$`)
 )
+
+// NormalizeFingerprint validates a secret fingerprint fail-closed, requiring an explicit
+// cryptographic prefix (`hmac-sha512:` or `sha512:`) and 32..128 hex chars.
+func NormalizeFingerprint(raw string) (string, bool) {
+	fp := strings.ToLower(strings.TrimSpace(raw))
+	if fp == "" || !fingerprintRe.MatchString(fp) {
+		return "", false
+	}
+	return fp, true
+}
+
+// FingerprintSecret computes a salted HMAC-SHA512 16-byte fingerprint prefix
+// (`hmac-sha512:<32 hex chars>`) for correlation without ever persisting raw secrets.
+func FingerprintSecret(sessionSalt []byte, secret string) string {
+	if len(sessionSalt) == 0 || secret == "" {
+		return ""
+	}
+	mac := hmac.New(sha512.New, sessionSalt)
+	_, _ = mac.Write([]byte(secret))
+	sum := mac.Sum(nil)
+	return FingerprintPrefix + hex.EncodeToString(sum[:16])
+}
 
 // ScrubText removes all ANSI/control escape sequences, smuggling characters, known credential
 // patterns, high-entropy tokens, and caller-supplied extraSecrets. Use for structured fields.
 func ScrubText(input string, extraSecrets ...string) string {
+	scrubbed, _ := ScrubTextWithFingerprints(input, nil, extraSecrets...)
+	return scrubbed
+}
+
+// ScrubTextWithFingerprints scrubs input identically to ScrubText and, when sessionSalt is
+// non-empty, returns deduplicated salted HMAC-SHA512 fingerprints for every redacted secret
+// without ever returning or storing raw secret material.
+func ScrubTextWithFingerprints(input string, sessionSalt []byte, extraSecrets ...string) (string, []string) {
 	cleaned := StripAllANSI(input)
-	return scrubSecrets(cleaned, extraSecrets...)
+	return scrubSecretsWithFingerprints(cleaned, sessionSalt, extraSecrets...)
 }
 
 // ScrubPTY preserves benign SGR/cursor escapes via SafeANSI while stripping OSC-52/DCS/C1/bidi
 // attacks and scrubbing all secrets before bytes touch disk. If an attacker splits a secret
 // across SGR escape codes, detection falls back to scrubbing the ANSI-stripped text fail-closed.
 func ScrubPTY(input string, extraSecrets ...string) string {
+	scrubbed, _ := ScrubPTYWithFingerprints(input, nil, extraSecrets...)
+	return scrubbed
+}
+
+// ScrubPTYWithFingerprints scrubs PTY output identically to ScrubPTY and, when sessionSalt is
+// non-empty, returns deduplicated salted HMAC-SHA512 fingerprints for every redacted secret.
+func ScrubPTYWithFingerprints(input string, sessionSalt []byte, extraSecrets ...string) (string, []string) {
 	safe := SafeANSI(input)
-	scrubbed := scrubSecrets(safe, extraSecrets...)
+	scrubbed, fps := scrubSecretsWithFingerprints(safe, sessionSalt, extraSecrets...)
 
 	// Defend against secret smuggling split across ANSI SGR codes (e.g. "sk-proj-\x1b[31m...").
 	strippedBefore := StripAllANSI(safe)
 	strippedAfter := StripAllANSI(scrubbed)
-	reScrubbed := scrubSecrets(strippedBefore, extraSecrets...)
+	reScrubbed, reFPs := scrubSecretsWithFingerprints(strippedBefore, sessionSalt, extraSecrets...)
 	if reScrubbed != strippedAfter {
-		return reScrubbed
+		return reScrubbed, reFPs
 	}
-	return scrubbed
+	return scrubbed, fps
 }
 
-func scrubSecrets(s string, extraSecrets ...string) string {
+type fpCollector struct {
+	salt []byte
+	seen map[string]struct{}
+	list []string
+}
+
+func (c *fpCollector) add(secret string) {
+	if len(c.salt) == 0 || secret == "" {
+		return
+	}
+	fp := FingerprintSecret(c.salt, secret)
+	if fp == "" {
+		return
+	}
+	if c.seen == nil {
+		c.seen = make(map[string]struct{})
+	}
+	if _, ok := c.seen[fp]; ok {
+		return
+	}
+	c.seen[fp] = struct{}{}
+	c.list = append(c.list, fp)
+}
+
+func scrubSecretsWithFingerprints(s string, sessionSalt []byte, extraSecrets ...string) (string, []string) {
+	collector := fpCollector{salt: sessionSalt}
 	res := s
 	for _, sec := range extraSecrets {
 		trimmed := strings.TrimSpace(sec)
-		if len(trimmed) >= 6 {
+		if len(trimmed) >= 6 && strings.Contains(res, trimmed) {
+			collector.add(trimmed)
 			res = strings.ReplaceAll(res, trimmed, Placeholder)
 		}
 	}
 	for i, re := range secretPatterns {
 		switch i {
+		case 3: // aws_secret_access_key / aws_session_token assignment
+			res = re.ReplaceAllStringFunc(res, func(m string) string {
+				if val := extractAssignmentValue(m); val != "" {
+					collector.add(val)
+				} else {
+					collector.add(m)
+				}
+				return Placeholder
+			})
+		case 9: // Authorization Bearer / Basic token
+			res = re.ReplaceAllStringFunc(res, func(m string) string {
+				if fields := strings.Fields(m); len(fields) >= 2 {
+					collector.add(fields[len(fields)-1])
+				} else {
+					collector.add(m)
+				}
+				return Placeholder
+			})
 		case 10: // URL credentials: keep scheme://user:, redact password
-			res = re.ReplaceAllString(res, "${1}"+Placeholder+"@")
+			res = replaceSubmatch2(res, re, func(g1, g2 string) string {
+				collector.add(g2)
+				return g1 + Placeholder + "@"
+			})
 		case 11: // Env assignments: keep variable name, redact value
-			res = re.ReplaceAllString(res, "${1}="+Placeholder)
+			res = replaceSubmatch2(res, re, func(g1, g2 string) string {
+				collector.add(g2)
+				return g1 + "=" + Placeholder
+			})
 		default:
-			res = re.ReplaceAllString(res, Placeholder)
+			res = re.ReplaceAllStringFunc(res, func(m string) string {
+				collector.add(m)
+				return Placeholder
+			})
 		}
 	}
-	return scrubHighEntropyTokens(res, DefaultEntropyThreshold)
+	res = scrubHighEntropyTokens(res, DefaultEntropyThreshold, &collector)
+	return res, collector.list
 }
 
-func scrubHighEntropyTokens(s string, threshold float64) string {
+func extractAssignmentValue(m string) string {
+	idx := strings.IndexAny(m, "=:")
+	if idx < 0 || idx+1 >= len(m) {
+		return ""
+	}
+	val := strings.TrimSpace(m[idx+1:])
+	val = strings.Trim(val, `"'`)
+	return strings.TrimSpace(val)
+}
+
+func replaceSubmatch2(s string, re *regexp.Regexp, fn func(g1, g2 string) string) string {
+	locs := re.FindAllStringSubmatchIndex(s, -1)
+	if len(locs) == 0 {
+		return s
+	}
+	var b strings.Builder
+	b.Grow(len(s))
+	last := 0
+	for _, loc := range locs {
+		b.WriteString(s[last:loc[0]])
+		g1, g2 := "", ""
+		if len(loc) >= 4 && loc[2] >= 0 && loc[3] >= 0 {
+			g1 = s[loc[2]:loc[3]]
+		}
+		if len(loc) >= 6 && loc[4] >= 0 && loc[5] >= 0 {
+			g2 = s[loc[4]:loc[5]]
+		}
+		b.WriteString(fn(g1, g2))
+		last = loc[1]
+	}
+	b.WriteString(s[last:])
+	return b.String()
+}
+
+func scrubHighEntropyTokens(s string, threshold float64, collector *fpCollector) string {
 	if len(s) < minEntropyTokenLen {
 		return s
 	}
@@ -111,6 +245,9 @@ func scrubHighEntropyTokens(s string, threshold float64) string {
 		}
 		tok := s[start:i]
 		if shouldRedactByEntropy(tok, threshold) {
+			if collector != nil {
+				collector.add(tok)
+			}
 			out.WriteString(Placeholder)
 		} else {
 			out.WriteString(tok)

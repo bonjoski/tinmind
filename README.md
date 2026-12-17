@@ -23,12 +23,14 @@ flowchart LR
     Redact --> Store[("~/.tinmind/traces/<br/>*.jsonl.zst (0600, OpenRoot)")]
     Aegis["aegisbox learn / test"] --> Store
     Store --> Replay["tinmind replay <id><br/>(--safe-ansi default)"]
+    Store --> Debrief["tinmind debrief<br/>(Compound Chain Detector)"]
     Store --> CM["coppermind ingest-tinmind<br/>(dead_end -> fix graph)"]
 ```
 
 - **Sub-0.05ms PTY Hot Path:** Non-blocking 16 MiB circular ring buffer decouples terminal I/O from compression and disk I/O — child sessions never stall.
 - **Pre-Disk Secret Redaction:** Scrubs API keys, PEM blocks, Bearer/JWT tokens, and high-entropy secrets (`>4.2 bits/char`) *before* bytes touch disk (`0600` inside `0700` `os.OpenRoot`).
 - **Safe-ANSI Replay by Default:** Strips `OSC-52` clipboard writes, DCS/APC/PM sequences, C1 controls, and Unicode Bidi overrides while keeping terminal colors intact.
+- **Deterministic Compound Chain Debrief (`tinmind debrief`):** Correlates `DefenseDowngradeChain`, `SecretToContextLeak` (via salted `HMAC-SHA512` secret fingerprints with zero raw secret storage), and `DependencySubstitutionDrift` across traces, `BLPR-v1` receipts, and bounded (`<=16 MiB`) `--event-stream` JSONL feeds.
 - **Ecosystem Native:** Replays [`aegisbox`](https://github.com/bonjoski/aegisbox) traces (`~/.flightdeck/traces/*.jsonl`) out of the box, exports `<=16 MiB` post-mortems straight into `coppermind ingest-tinmind`, and emits `BLPR-v1` DSSE receipts.
 - **100% Local Safe Harbor:** Zero network sockets, zero cloud telemetry, zero Touch ID stalls across $N=8$ parallel worktrees.
 
@@ -86,7 +88,21 @@ tinmind replay tm-20261127-a81c --step --failures-only
 tinmind export latest --for-coppermind -o - | coppermind ingest-tinmind -
 ```
 
-### 4. Inspect, Verify & Prune Local Storage
+### 4. Debrief Sessions for Compound Security Bypass Chains
+
+```bash
+# Correlate the latest session trace deterministically (0.00ms hot-path tax, zero LLM calls)
+tinmind debrief --last-session --why
+
+# Compose local Airlock/Argus JSONL event streams and emit a mode-0600 JSON DebriefReport
+tinmind debrief --last-session \
+  --event-stream ~/.local/state/airlock/events.jsonl \
+  --json -o ~/.tinmind/debrief/latest.json
+```
+
+See [docs/use-cases/05-session-debrief-and-compound-chains.md](docs/use-cases/05-session-debrief-and-compound-chains.md) for the compound chain rules (`TM-CHAIN-DOWNGRADE`, `TM-CHAIN-SECRET-LEAK`, `TM-CHAIN-DEP-DRIFT`), `DebriefReport` JSON schema, and zero-plaintext salted `HMAC-SHA512` fingerprint guarantees.
+
+### 5. Inspect, Verify & Prune Local Storage
 
 ```bash
 tinmind inspect latest --failures-only --json
@@ -104,9 +120,9 @@ See [docs/use-cases/01-debugging-derailed-agent-swarms.md](docs/use-cases/01-deb
 | :--- | :--- |
 | **Hop Tax** | `<0.05ms` ring buffer enqueue on PTY writes; disk stalls drop oldest frame cleanly |
 | **Concurrency ($N=8$)** | Per-session `O_CREAT\|O_EXCL` trace files + non-blocking `flock` FIFO pruner; 0 Touch ID stalls |
-| **Pre-Disk Privacy** | Regex + Shannon entropy (`>4.2`) + ANSI-split smuggling defense before disk write |
+| **Pre-Disk Privacy** | Regex + Shannon entropy (`>4.2`) + ANSI-split smuggling defense + salted `HMAC-SHA512` secret fingerprints (`0` plaintext stored) |
 | **Replay Safety** | `--safe-ansi` default-on strips `OSC-52`, DCS, APC, PM, C1, and Bidi overrides; 64 MiB zstd bomb cap |
-| **Path Confinement** | Go `os.OpenRoot` + `Lstat` symlink refusal + strict trace-ID allowlist |
+| **Path Confinement** | Go `os.OpenRoot` + `O_NOFOLLOW` + `Lstat` symlink refusal + `16 MiB` stream cap + mode `0600` debrief outputs |
 
 ---
 

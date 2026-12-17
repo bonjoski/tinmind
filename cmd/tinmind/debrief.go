@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -149,12 +150,19 @@ func cmdDebrief(args []string, stdout, stderr io.Writer) int {
 		}
 	}
 
-	for _, streamPath := range eventStreams {
-		streamEvents, err := correlate.ReadEventStream(streamPath, correlate.MaxStreamBytes)
-		if err != nil {
-			return renderDebriefErr(stderr, err, *asJSON, *showWhy)
+	if len(eventStreams) > 0 {
+		streamSalt := make([]byte, 32)
+		if _, rErr := rand.Read(streamSalt); rErr != nil {
+			return renderDebriefErr(stderr, rErr, *asJSON, *showWhy)
 		}
-		allEvents = append(allEvents, streamEvents...)
+		defer clear(streamSalt)
+		for _, streamPath := range eventStreams {
+			streamEvents, err := correlate.ReadEventStreamWithSalt(streamPath, correlate.MaxStreamBytes, streamSalt)
+			if err != nil {
+				return renderDebriefErr(stderr, err, *asJSON, *showWhy)
+			}
+			allEvents = append(allEvents, streamEvents...)
+		}
 	}
 
 	report, err := engine.Analyze(context.Background(), resolvedSessionID, resolvedTracePath, allEvents)
@@ -189,6 +197,9 @@ func writeDebriefReportAtomic(outPath string, report *correlate.DebriefReport) e
 	}
 	parent := filepath.Dir(absOut)
 	base := filepath.Base(absOut)
+	if base == "" || base == "." || base == ".." {
+		return fmt.Errorf("%w: invalid output filename %q", correlate.ErrMalformedStream, outPath)
+	}
 
 	if err := trace.EnsureSafeTraceDir(parent); err != nil {
 		return err
@@ -200,8 +211,15 @@ func writeDebriefReportAtomic(outPath string, report *correlate.DebriefReport) e
 	}
 	defer func() { _ = root.Close() }()
 
-	if fi, err := root.Lstat(base); err == nil && fi.Mode()&os.ModeSymlink != 0 {
-		return fmt.Errorf("%w: %s", trace.ErrSymlinkRefused, absOut)
+	if fi, err := root.Lstat(base); err == nil {
+		if fi.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("%w: %s", trace.ErrSymlinkRefused, absOut)
+		}
+		if !fi.Mode().IsRegular() {
+			return fmt.Errorf("%w: %s is not a regular file", correlate.ErrMalformedStream, absOut)
+		}
+	} else if !os.IsNotExist(err) {
+		return err
 	}
 
 	data, err := json.MarshalIndent(report, "", "  ")

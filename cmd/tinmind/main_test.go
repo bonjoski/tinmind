@@ -4,9 +4,11 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -562,4 +564,168 @@ func TestCLI_DebriefCorrelateAndErrors(t *testing.T) {
 	if code := run([]string{"debrief", "--event-stream", symStream, "--json"}, nil, &stdout, &stderr); code != ux.ExitSecurityErr {
 		t.Fatalf("expected ExitSecurityErr (126) on symlink stream, got %d (err=%q)", code, stderr.String())
 	}
+}
+
+func TestCLI_DebriefSaltedHMACAndConfinement(t *testing.T) {
+	dir := t.TempDir()
+	base := time.Date(2026, 12, 16, 17, 0, 0, 0, time.UTC)
+	leakedSecret := "sk-proj-AAAABBBBCCCCDDDDEEEEFFFF11112222"
+
+	tw, err := trace.NewWriter(trace.WriterOptions{
+		TraceDir: dir,
+		TraceID:  "tm-hmac-cli-01",
+		Format:   trace.FormatJSONL,
+	})
+	if err != nil {
+		t.Fatalf("NewWriter: %v", err)
+	}
+	_ = tw.WriteEvent(trace.Event{
+		TS:      base,
+		Type:    trace.TypeMCPCall,
+		Tool:    "locksmith_get_secret",
+		Command: "OPENAI_API_KEY=" + leakedSecret,
+	})
+	_ = tw.WriteEvent(trace.Event{
+		TS:   base.Add(10 * time.Second),
+		Type: trace.TypeStdout,
+		Data: "agent env dump: " + leakedSecret,
+	})
+	if _, _, err := tw.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+
+	rawTrace, err := os.ReadFile(tw.Path())
+	if err != nil || strings.Contains(string(rawTrace), leakedSecret) {
+		t.Fatalf("raw secret leaked to trace disk or read failed: err=%v", err)
+	}
+
+	// Pre-create loose 0644 file at outFile to verify atomic rewrite restores strict 0600 mode.
+	outDir := t.TempDir()
+	outFile := filepath.Join(outDir, "debrief.json")
+	if err := os.WriteFile(outFile, []byte("{}"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	var stdout, stderr bytes.Buffer
+	code := run([]string{
+		"debrief",
+		"--session", "tm-hmac-cli-01",
+		"--trace-dir", dir,
+		"-o", outFile,
+		"--json",
+	}, nil, &stdout, &stderr)
+	if code != ux.ExitOK {
+		t.Fatalf("debrief exit=%d stderr=%q", code, stderr.String())
+	}
+	if strings.Contains(stdout.String(), leakedSecret) {
+		t.Fatalf("raw secret leaked into CLI stdout!")
+	}
+	outBytes, err := os.ReadFile(outFile)
+	if err != nil || strings.Contains(string(outBytes), leakedSecret) {
+		t.Fatalf("raw secret leaked into -o report file or read failed: err=%v", err)
+	}
+	fi, err := os.Stat(outFile)
+	if err != nil || fi.Mode().Perm() != 0o600 {
+		t.Fatalf("expected atomic output mode 0600, err=%v mode=%v", err, fi)
+	}
+
+	var rep correlate.DebriefReport
+	if err := json.Unmarshal(stdout.Bytes(), &rep); err != nil {
+		t.Fatalf("unmarshal DebriefReport: %v", err)
+	}
+	if len(rep.Findings) != 1 || rep.Findings[0].RuleID != correlate.RuleSecretToContextLeak ||
+		!strings.Contains(rep.Findings[0].Explanation, "salted_hmac_sha512_fingerprint_match") {
+		t.Fatalf("expected salted HMAC-SHA512 leak finding, got %+v", rep.Findings)
+	}
+
+	// Symlinked -o output target must fail closed with ExitSecurityErr (126).
+	symOut := filepath.Join(outDir, "sym-out.json")
+	_ = os.Symlink(outFile, symOut)
+	stdout.Reset()
+	stderr.Reset()
+	if code := run([]string{"debrief", "--session", "tm-hmac-cli-01", "--trace-dir", dir, "-o", symOut, "--json"}, nil, &stdout, &stderr); code != ux.ExitSecurityErr {
+		t.Fatalf("expected ExitSecurityErr on symlinked -o target, got %d (err=%q)", code, stderr.String())
+	}
+
+	// Existing directory as -o target must fail closed with ExitPolicyDeny (10).
+	subDir := filepath.Join(outDir, "dir-out")
+	_ = os.Mkdir(subDir, 0o700)
+	stdout.Reset()
+	stderr.Reset()
+	if code := run([]string{"debrief", "--session", "tm-hmac-cli-01", "--trace-dir", dir, "-o", subDir, "--json"}, nil, &stdout, &stderr); code != ux.ExitPolicyDeny {
+		t.Fatalf("expected ExitPolicyDeny on directory -o target, got %d (err=%q)", code, stderr.String())
+	}
+}
+
+func TestCLI_DebriefParallelN8Race(t *testing.T) {
+	traceDir := t.TempDir()
+	outDir := t.TempDir()
+	base := time.Date(2026, 12, 16, 17, 10, 0, 0, time.UTC)
+
+	var wg sync.WaitGroup
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			sess := fmt.Sprintf("tm-cli-n8-%d", id)
+			secret := fmt.Sprintf("sk-proj-ParallelCLI%dSecretValueAABBCCDD%02d", id, id)
+
+			tw, err := trace.NewWriter(trace.WriterOptions{
+				TraceDir: traceDir,
+				TraceID:  sess,
+				Format:   trace.FormatZstd,
+			})
+			if err != nil {
+				t.Errorf("worker %d NewWriter: %v", id, err)
+				return
+			}
+			_ = tw.WriteEvent(trace.Event{
+				TS:      base,
+				Type:    trace.TypeMCPCall,
+				Tool:    "locksmith_checkout_lease",
+				Command: "API_SECRET=" + secret,
+			})
+			_ = tw.WriteEvent(trace.Event{
+				TS:   base.Add(15 * time.Second),
+				Type: trace.TypeStdout,
+				Data: "dump " + secret,
+			})
+			if _, _, err := tw.Close(); err != nil {
+				t.Errorf("worker %d Close: %v", id, err)
+				return
+			}
+
+			outPath := filepath.Join(outDir, fmt.Sprintf("report-%d.json", id))
+			var stdout, stderr bytes.Buffer
+			code := run([]string{
+				"debrief",
+				"--session", sess,
+				"--trace-dir", traceDir,
+				"-o", outPath,
+				"--json",
+			}, nil, &stdout, &stderr)
+			if code != ux.ExitOK {
+				t.Errorf("worker %d debrief exit=%d stderr=%q", id, code, stderr.String())
+				return
+			}
+			if strings.Contains(stdout.String(), secret) {
+				t.Errorf("worker %d raw secret in stdout", id)
+				return
+			}
+			fi, err := os.Stat(outPath)
+			if err != nil || fi.Mode().Perm() != 0o600 {
+				t.Errorf("worker %d output perm=%v err=%v", id, fi, err)
+				return
+			}
+			var rep correlate.DebriefReport
+			if err := json.Unmarshal(stdout.Bytes(), &rep); err != nil {
+				t.Errorf("worker %d json unmarshal: %v", id, err)
+				return
+			}
+			if len(rep.Findings) != 1 || rep.Findings[0].SessionID != sess || rep.Findings[0].RuleID != correlate.RuleSecretToContextLeak {
+				t.Errorf("worker %d unexpected findings: %+v", id, rep)
+			}
+		}(i)
+	}
+	wg.Wait()
 }

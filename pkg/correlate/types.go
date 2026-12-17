@@ -60,9 +60,10 @@ type EventRecord struct {
 	Source            string            `json:"source"`
 	Kind              EventKind         `json:"kind"`
 	Summary           string            `json:"summary"`
-	FilePath          string            `json:"file_path,omitempty"`
-	SecretFingerprint string            `json:"secret_fingerprint,omitempty"`
-	Metadata          map[string]string `json:"metadata,omitempty"`
+	FilePath           string            `json:"file_path,omitempty"`
+	SecretFingerprint  string            `json:"secret_fingerprint,omitempty"`
+	SecretFingerprints []string          `json:"secret_fingerprints,omitempty"`
+	Metadata           map[string]string `json:"metadata,omitempty"`
 }
 
 // ChainFinding describes a detected multi-step security bypass or leak pattern.

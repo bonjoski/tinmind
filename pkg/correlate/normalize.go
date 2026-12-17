@@ -3,10 +3,8 @@ package correlate
 import (
 	"bufio"
 	"bytes"
-	"crypto/hmac"
-	"crypto/sha512"
+	"crypto/rand"
 	"encoding/base64"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -23,25 +21,22 @@ import (
 	"github.com/bonjoski/tinmind/pkg/trace"
 )
 
-const fingerprintPrefix = "hmac-sha512:"
-
-var fingerprintRe = regexp.MustCompile(`^(?:hmac-sha512:|sha512:)?[a-f0-9]{16,128}$`)
-
 // FingerprintSecret computes a salted HMAC-SHA512 16-byte fingerprint prefix for secret
 // correlation without ever persisting raw secret material.
 func FingerprintSecret(sessionSalt []byte, secret string) string {
-	if len(sessionSalt) == 0 || secret == "" {
-		return ""
-	}
-	mac := hmac.New(sha512.New, sessionSalt)
-	_, _ = mac.Write([]byte(secret))
-	sum := mac.Sum(nil)
-	return fingerprintPrefix + hex.EncodeToString(sum[:16])
+	return redact.FingerprintSecret(sessionSalt, secret)
 }
 
 // NormalizeEventRecord sanitizes an EventRecord: strips ANSI/Bidi sequences, scrubs secrets,
 // validates secret fingerprints fail-closed, and bounds Summary to <=256 bytes.
 func NormalizeEventRecord(ev EventRecord, fallbackSeq uint64) EventRecord {
+	return NormalizeEventRecordWithSalt(ev, fallbackSeq, nil)
+}
+
+// NormalizeEventRecordWithSalt sanitizes an EventRecord like NormalizeEventRecord and, when
+// sessionSalt is non-empty, computes salted HMAC-SHA512 fingerprints for any newly scrubbed
+// secrets before discarding raw secret material.
+func NormalizeEventRecordWithSalt(ev EventRecord, fallbackSeq uint64, sessionSalt []byte) EventRecord {
 	if ev.Seq == 0 {
 		ev.Seq = fallbackSeq
 	}
@@ -55,6 +50,19 @@ func NormalizeEventRecord(ev EventRecord, fallbackSeq uint64) EventRecord {
 	}
 	ev.Kind = normalizeKind(ev.Kind)
 	ev.FilePath = sanitizeBounded(ev.FilePath, 512)
+
+	seenFP := make(map[string]struct{})
+	var fps []string
+	addFP := func(fp string) {
+		if fp == "" {
+			return
+		}
+		if _, ok := seenFP[fp]; ok {
+			return
+		}
+		seenFP[fp] = struct{}{}
+		fps = append(fps, fp)
+	}
 
 	var meta map[string]string
 	redactionTriggered := false
@@ -73,9 +81,12 @@ func NormalizeEventRecord(ev EventRecord, fallbackSeq uint64) EventRecord {
 				continue
 			}
 			stripped := redact.StripAllANSI(v)
-			scrubbed := redact.ScrubText(v)
+			scrubbed, fieldFPs := redact.ScrubTextWithFingerprints(v, sessionSalt)
 			if scrubbed != stripped || strings.Contains(scrubbed, redact.Placeholder) {
 				redactionTriggered = true
+			}
+			for _, fp := range fieldFPs {
+				addFP(fp)
 			}
 			meta[ck] = truncateUTF8(scrubbed, 2048)
 		}
@@ -94,25 +105,45 @@ func NormalizeEventRecord(ev EventRecord, fallbackSeq uint64) EventRecord {
 	}
 
 	strippedSummary := redact.StripAllANSI(rawSummary)
-	scrubbedSummary := redact.ScrubText(rawSummary)
+	scrubbedSummary, sumFPs := redact.ScrubTextWithFingerprints(rawSummary, sessionSalt)
 	if scrubbedSummary != strippedSummary || strings.Contains(scrubbedSummary, redact.Placeholder) ||
 		strings.Contains(scrubbedSummary, "[LOCKSMITH_SLICE_") || strings.Contains(scrubbedSummary, "[SECRET_REF_") {
 		redactionTriggered = true
 	}
+	for _, fp := range sumFPs {
+		addFP(fp)
+	}
 	ev.Summary = truncateUTF8(scrubbedSummary, MaxSummaryBytes)
 
-	fp := strings.ToLower(strings.TrimSpace(ev.SecretFingerprint))
-	if fp != "" {
-		if fingerprintRe.MatchString(fp) {
-			if !strings.Contains(fp, ":") {
-				fp = fingerprintPrefix + fp
-			}
-			ev.SecretFingerprint = fp
+	if strings.TrimSpace(ev.SecretFingerprint) != "" {
+		if norm, ok := redact.NormalizeFingerprint(ev.SecretFingerprint); ok {
+			addFP(norm)
 		} else {
 			// Refuse potential plaintext secret smuggled in SecretFingerprint fail-closed.
-			ev.SecretFingerprint = ""
 			redactionTriggered = true
 		}
+	}
+	for _, rawFP := range ev.SecretFingerprints {
+		if strings.TrimSpace(rawFP) == "" {
+			continue
+		}
+		if norm, ok := redact.NormalizeFingerprint(rawFP); ok {
+			addFP(norm)
+		} else {
+			redactionTriggered = true
+		}
+	}
+
+	if len(fps) > 0 {
+		ev.SecretFingerprint = fps[0]
+		if len(fps) > 1 {
+			ev.SecretFingerprints = fps
+		} else {
+			ev.SecretFingerprints = nil
+		}
+	} else {
+		ev.SecretFingerprint = ""
+		ev.SecretFingerprints = nil
 	}
 
 	if redactionTriggered {
@@ -185,84 +216,68 @@ func NormalizeTraceEvent(ev trace.Event, fallbackSessionID string, fallbackSeq u
 	}
 
 	rec := EventRecord{
-		SessionID: sessID,
-		Seq:       seq,
-		Timestamp: ev.TS.UTC(),
-		Source:    source,
-		Kind:      kind,
-		Summary:   rawJoined,
-		Metadata:  meta,
+		SessionID:          sessID,
+		Seq:                seq,
+		Timestamp:          ev.TS.UTC(),
+		Source:             source,
+		Kind:               kind,
+		Summary:            rawJoined,
+		SecretFingerprint:  ev.SecretFingerprint,
+		SecretFingerprints: ev.SecretFingerprints,
+		Metadata:           meta,
 	}
 	return NormalizeEventRecord(rec, seq)
 }
 
 // ReadEventStream reads a generic JSONL EventRecord stream inside os.OpenRoot with
-// strict Lstat non-symlink checks, regular-file enforcement, 16 MiB cap, and 256 KiB line cap.
+// O_NOFOLLOW + O_NONBLOCK, strict Lstat non-symlink checks, regular-file and safe-mode
+// enforcement, 16 MiB cap, and 256 KiB line cap.
 func ReadEventStream(streamPath string, maxBytes int64) ([]EventRecord, error) {
+	return ReadEventStreamWithSalt(streamPath, maxBytes, nil)
+}
+
+// ReadEventStreamWithSalt reads a generic JSONL EventRecord stream like ReadEventStream,
+// using caller-supplied sessionSalt (or an ephemeral 32B salt if empty) so multiple streams
+// in the same debrief share consistent salted HMAC-SHA512 secret fingerprints.
+func ReadEventStreamWithSalt(streamPath string, maxBytes int64, sessionSalt []byte) ([]EventRecord, error) {
 	if strings.TrimSpace(streamPath) == "" {
 		return nil, fmt.Errorf("%w: empty stream path", ErrMalformedStream)
 	}
-	if maxBytes <= 0 {
+	if maxBytes <= 0 || maxBytes > MaxStreamBytes {
 		maxBytes = MaxStreamBytes
 	}
 
-	absPath, err := filepath.Abs(streamPath)
-	if err != nil {
-		return nil, fmt.Errorf("%w: %v", ErrMalformedStream, err)
-	}
-	parent := filepath.Dir(absPath)
-	base := filepath.Base(absPath)
-
-	pfi, err := os.Lstat(parent)
+	root, f, _, err := openConfinedRegularFile(streamPath, maxBytes)
 	if err != nil {
 		return nil, err
 	}
-	if pfi.Mode()&os.ModeSymlink != 0 {
-		return nil, fmt.Errorf("%w: %s", trace.ErrSymlinkRefused, parent)
-	}
-	if !pfi.IsDir() {
-		return nil, fmt.Errorf("%w: %s is not a directory", trace.ErrUnsafeTraceDir, parent)
-	}
+	defer func() {
+		_ = f.Close()
+		_ = root.Close()
+	}()
 
-	root, err := os.OpenRoot(parent)
-	if err != nil {
-		return nil, err
-	}
-	defer func() { _ = root.Close() }()
-
-	fi, err := root.Lstat(base)
-	if err != nil {
-		return nil, err
-	}
-	if fi.Mode()&os.ModeSymlink != 0 {
-		return nil, fmt.Errorf("%w: %s", trace.ErrSymlinkRefused, absPath)
-	}
-	if !fi.Mode().IsRegular() {
-		return nil, fmt.Errorf("%w: %s is not a regular file", ErrMalformedStream, absPath)
-	}
-
-	f, err := root.Open(base)
-	if err != nil {
-		return nil, err
-	}
-	defer func() { _ = f.Close() }()
-
-	sfi, err := f.Stat()
-	if err != nil {
-		return nil, err
-	}
-	if !sfi.Mode().IsRegular() {
-		return nil, fmt.Errorf("%w: %s is not a regular file", ErrMalformedStream, absPath)
-	}
-
-	return ParseEventStreamReader(f, maxBytes)
+	return parseEventStreamReaderWithSalt(f, maxBytes, sessionSalt)
 }
 
 // ParseEventStreamReader parses bounded JSONL EventRecord lines from r fail-closed.
 func ParseEventStreamReader(r io.Reader, maxBytes int64) ([]EventRecord, error) {
-	if maxBytes <= 0 {
+	return parseEventStreamReaderWithSalt(r, maxBytes, nil)
+}
+
+func parseEventStreamReaderWithSalt(r io.Reader, maxBytes int64, sessionSalt []byte) ([]EventRecord, error) {
+	if maxBytes <= 0 || maxBytes > MaxStreamBytes {
 		maxBytes = MaxStreamBytes
 	}
+	streamSalt := sessionSalt
+	if len(streamSalt) == 0 {
+		ephemeral := make([]byte, 32)
+		if _, err := rand.Read(ephemeral); err != nil {
+			return nil, fmt.Errorf("generate stream fingerprint salt: %w", err)
+		}
+		defer clear(ephemeral)
+		streamSalt = ephemeral
+	}
+
 	limited := &io.LimitedReader{R: r, N: maxBytes + 1}
 	br := bufio.NewReaderSize(limited, 64*1024)
 
@@ -286,7 +301,7 @@ func ParseEventStreamReader(r io.Reader, maxBytes int64) ([]EventRecord, error) 
 			if ev.Kind == "" {
 				return nil, fmt.Errorf("%w at line %d: missing kind", ErrMalformedStream, lineNum)
 			}
-			out = append(out, NormalizeEventRecord(ev, lineNum))
+			out = append(out, NormalizeEventRecordWithSalt(ev, lineNum, streamSalt))
 		}
 		if errors.Is(err, io.EOF) {
 			break
@@ -295,65 +310,27 @@ func ParseEventStreamReader(r io.Reader, maxBytes int64) ([]EventRecord, error) 
 	return out, nil
 }
 
-// LoadReceiptEvents reads a BLPR-v1 DSSE receipt safely inside os.OpenRoot and converts any
-// non-allow verdict into a normalized EventRecord for correlation.
+// LoadReceiptEvents reads a BLPR-v1 DSSE receipt safely inside os.OpenRoot with O_NOFOLLOW
+// and converts any non-allow verdict into a normalized EventRecord for correlation.
 func LoadReceiptEvents(receiptPath, fallbackSessionID string) ([]EventRecord, error) {
 	if strings.TrimSpace(receiptPath) == "" {
 		return nil, nil
 	}
-	absPath, err := filepath.Abs(receiptPath)
+	const maxReceiptBytes int64 = 2 * 1024 * 1024
+	root, f, _, err := openConfinedRegularFile(receiptPath, maxReceiptBytes)
 	if err != nil {
 		return nil, err
 	}
-	parent := filepath.Dir(absPath)
-	base := filepath.Base(absPath)
+	defer func() {
+		_ = f.Close()
+		_ = root.Close()
+	}()
 
-	pfi, err := os.Lstat(parent)
+	raw, err := io.ReadAll(io.LimitReader(f, maxReceiptBytes+1))
 	if err != nil {
 		return nil, err
 	}
-	if pfi.Mode()&os.ModeSymlink != 0 {
-		return nil, fmt.Errorf("%w: %s", trace.ErrSymlinkRefused, parent)
-	}
-	if !pfi.IsDir() {
-		return nil, fmt.Errorf("%w: %s is not a directory", trace.ErrUnsafeTraceDir, parent)
-	}
-	root, err := os.OpenRoot(parent)
-	if err != nil {
-		return nil, err
-	}
-	defer func() { _ = root.Close() }()
-
-	fi, err := root.Lstat(base)
-	if err != nil {
-		return nil, err
-	}
-	if fi.Mode()&os.ModeSymlink != 0 {
-		return nil, fmt.Errorf("%w: %s", trace.ErrSymlinkRefused, absPath)
-	}
-	if !fi.Mode().IsRegular() {
-		return nil, fmt.Errorf("%w: %s is not a regular file", ErrMalformedStream, absPath)
-	}
-
-	f, err := root.Open(base)
-	if err != nil {
-		return nil, err
-	}
-	defer func() { _ = f.Close() }()
-
-	sfi, err := f.Stat()
-	if err != nil {
-		return nil, err
-	}
-	if !sfi.Mode().IsRegular() {
-		return nil, fmt.Errorf("%w: %s is not a regular file", ErrMalformedStream, absPath)
-	}
-
-	raw, err := io.ReadAll(io.LimitReader(f, 2*1024*1024+1))
-	if err != nil {
-		return nil, err
-	}
-	if len(raw) > 2*1024*1024 {
+	if int64(len(raw)) > maxReceiptBytes {
 		return nil, fmt.Errorf("%w: receipt exceeds 2 MiB cap", ErrStreamLimit)
 	}
 
@@ -395,6 +372,74 @@ func LoadReceiptEvents(receiptPath, fallbackSessionID string) ([]EventRecord, er
 		},
 	}, 1)
 	return []EventRecord{ev}, nil
+}
+
+func openConfinedRegularFile(targetPath string, maxBytes int64) (*os.Root, *os.File, os.FileInfo, error) {
+	absPath, err := filepath.Abs(targetPath)
+	if err != nil {
+		return nil, nil, nil, fmt.Errorf("%w: %v", ErrMalformedStream, err)
+	}
+	parent := filepath.Dir(absPath)
+	base := filepath.Base(absPath)
+
+	pfi, err := os.Lstat(parent)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	if pfi.Mode()&os.ModeSymlink != 0 {
+		return nil, nil, nil, fmt.Errorf("%w: %s", trace.ErrSymlinkRefused, parent)
+	}
+	if !pfi.IsDir() {
+		return nil, nil, nil, fmt.Errorf("%w: %s is not a directory", trace.ErrUnsafeTraceDir, parent)
+	}
+
+	root, err := os.OpenRoot(parent)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+
+	fi, err := root.Lstat(base)
+	if err != nil {
+		_ = root.Close()
+		return nil, nil, nil, err
+	}
+	if fi.Mode()&os.ModeSymlink != 0 {
+		_ = root.Close()
+		return nil, nil, nil, fmt.Errorf("%w: %s", trace.ErrSymlinkRefused, absPath)
+	}
+	if !fi.Mode().IsRegular() {
+		_ = root.Close()
+		return nil, nil, nil, fmt.Errorf("%w: %s is not a regular file", ErrMalformedStream, absPath)
+	}
+
+	f, err := openRootFileNoFollow(root, base)
+	if err != nil {
+		_ = root.Close()
+		return nil, nil, nil, err
+	}
+
+	sfi, err := f.Stat()
+	if err != nil {
+		_ = f.Close()
+		_ = root.Close()
+		return nil, nil, nil, err
+	}
+	if !sfi.Mode().IsRegular() {
+		_ = f.Close()
+		_ = root.Close()
+		return nil, nil, nil, fmt.Errorf("%w: %s is not a regular file", ErrMalformedStream, absPath)
+	}
+	if err := verifySafeStreamFileMode(sfi, absPath); err != nil {
+		_ = f.Close()
+		_ = root.Close()
+		return nil, nil, nil, err
+	}
+	if maxBytes > 0 && sfi.Size() > maxBytes {
+		_ = f.Close()
+		_ = root.Close()
+		return nil, nil, nil, fmt.Errorf("%w (file size %d exceeds limit %d bytes)", ErrStreamLimit, sfi.Size(), maxBytes)
+	}
+	return root, f, sfi, nil
 }
 
 func readBoundedLine(r *bufio.Reader, maxLen int) ([]byte, error) {
