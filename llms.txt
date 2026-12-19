@@ -1,4 +1,4 @@
-# tinmind (`bonjoski/tinmind` v0.3.0)
+# tinmind (`bonjoski/tinmind` v0.3.1)
 
 > Sovereign local PTY flight recorder & deterministic TTY replay for autonomous coding agents (`bonjoski/tinmind`, Apache-2.0, Go 1.27+).
 
@@ -7,4 +7,4 @@
 - `tinmind verify <id|latest> [--receipt <dsse.json>] [--pubkey <mldsa87.pub>] [--json]`: Validates `BLPR-v1` DSSE `ML-DSA-87` signatures and `SHA-512` trace digests (`exit 3` on tamper, `exit 0` verified).
 - `tinmind export <id|latest> --for-coppermind [-o <path|->]`: Streams clean `<=16 MiB` JSONL to stdout (`-o -`) or `0600` file for `coppermind ingest-tinmind`.
 - `tinmind debrief [--last-session | --session <id>] [--event-stream <path>] [--window 15m] [-o <path>] [--json] [--why]`: Deterministic sliding-window compound chain detector (`DefenseDowngradeChain`, `SecretToContextLeak` via salted `HMAC-SHA512` fingerprints, `DependencySubstitutionDrift`) with `os.OpenRoot`+`O_NOFOLLOW`, `16 MiB` per-stream cap, and mode `0600` JSON reports.
-- `tinmind list` / `inspect` / `prune [--dry-run] [--json]` / `doctor [--fix] [--dry-run] [--strict] [--json]` / `completion <bash|zsh|fish>` / `version [--json]`.
+- `tinmind list` / `inspect` / `prune [--dry-run] [--json]` / `doctor [--fix] [--dry-run] [--strict] [--json]` / `policy <manifest|validate --stdin>` / `completion <bash|zsh|fish>` / `version [--json]`.

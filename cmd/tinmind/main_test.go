@@ -116,7 +116,7 @@ func TestCLI_RecordInspectReplayExportPruneDoctor(t *testing.T) {
 
 func TestCLI_HelpStdoutUnknownFlagsAndEnvJSON(t *testing.T) {
 	// Every subcommand --help must print to STDOUT and exit 0 with empty STDERR.
-	subcommands := []string{"record", "replay", "list", "inspect", "export", "verify", "debrief", "prune", "doctor", "completion", "version"}
+	subcommands := []string{"record", "replay", "list", "inspect", "export", "verify", "debrief", "prune", "doctor", "policy", "completion", "version"}
 	for _, sub := range subcommands {
 		var stdout, stderr bytes.Buffer
 		code := run([]string{sub, "--help"}, nil, &stdout, &stderr)

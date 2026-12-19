@@ -22,6 +22,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/bonjoski/tinmind/pkg/epvp"
 	"github.com/bonjoski/tinmind/pkg/ptyrec"
 	"github.com/bonjoski/tinmind/pkg/receipt"
 	"github.com/bonjoski/tinmind/pkg/redact"
@@ -44,6 +45,26 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 
 	sub := args[0]
 	rest := args[1:]
+
+	var activePolicy epvp.Policy
+	var policyActive bool
+	if sub != "policy" && sub != "-h" && sub != "--help" && sub != "help" {
+		var pErr error
+		activePolicy, policyActive, pErr = epvp.LoadFromEnv()
+		if pErr != nil {
+			asJSON := resolveJSONFlag(args, defaultJSONOutput())
+			showWhy := resolveBoolFlag(args, "why")
+			return renderFixForward(stderr, &ux.FixForwardError{
+				Tool:           "tinmind",
+				Code:           "TINMIND_POLICY_INVALID",
+				Summary:        pErr.Error(),
+				RemediationCmd: "tinmind policy validate --stdin",
+				WhyOneLiner:    "BONJOSKI_POLICY_TINMIND failed fail-closed PPMS v1 schema validation at startup.",
+				ExitCode:       ux.ExitPolicyDeny,
+			}, asJSON, showWhy)
+		}
+	}
+
 	switch sub {
 	case "-h", "--help", "help":
 		printHelp(stdout)
@@ -51,23 +72,25 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	case "-v", "--version", "version":
 		return cmdVersion(rest, stdout, stderr)
 	case "record", "rec":
-		return cmdRecord(rest, stdin, stdout, stderr)
+		return cmdRecord(rest, stdin, stdout, stderr, activePolicy, policyActive)
 	case "replay", "play":
-		return cmdReplay(rest, stdin, stdout, stderr)
+		return cmdReplay(rest, stdin, stdout, stderr, activePolicy, policyActive)
 	case "list", "ls":
 		return cmdList(rest, stdout, stderr)
 	case "inspect", "show":
 		return cmdInspect(rest, stdout, stderr)
 	case "export":
-		return cmdExport(rest, stdout, stderr)
+		return cmdExport(rest, stdout, stderr, activePolicy, policyActive)
 	case "verify":
 		return cmdVerify(rest, stdout, stderr)
 	case "debrief":
-		return cmdDebrief(rest, stdout, stderr)
+		return cmdDebrief(rest, stdout, stderr, activePolicy, policyActive)
 	case "prune":
-		return cmdPrune(rest, stdout, stderr)
+		return cmdPrune(rest, stdout, stderr, activePolicy, policyActive)
 	case "doctor":
 		return cmdDoctor(rest, stdout, stderr)
+	case "policy":
+		return cmdPolicy(rest, stdin, stdout, stderr)
 	case "completion":
 		return cmdCompletion(rest, stdout, stderr)
 	default:
@@ -90,7 +113,7 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 			Code:           "TINMIND_UNKNOWN_COMMAND",
 			Summary:        fmt.Sprintf("unknown command %q", sub),
 			RemediationCmd: "tinmind --help",
-			WhyOneLiner:    "Supported commands: record, replay, list, inspect, export, verify, debrief, prune, doctor, completion, version.",
+			WhyOneLiner:    "Supported commands: record, replay, list, inspect, export, verify, debrief, prune, doctor, policy, completion, version.",
 			ExitCode:       ux.ExitUsageErr,
 		}
 		_ = ff.Render(stderr, asJSON, showWhy)
@@ -113,6 +136,7 @@ Core Workflow:
 Maintenance & Diagnostics:
   tinmind prune [--dry-run] [--max-mb 500]        Enforce FIFO disk quota and retention window
   tinmind doctor [--fix] [--dry-run] [--strict]   Verify trace directory safety, permissions, and quota
+  tinmind policy <manifest|validate --stdin>      Emit PPMS v1 manifest or validate EPVP 1.0 policy
   tinmind completion <bash|zsh|fish>              Generate shell autocompletion script
   tinmind version [--json]                        Print version and build provenance
 
@@ -150,7 +174,7 @@ func cmdVersion(args []string, stdout, stderr io.Writer) int {
 	return ux.ExitOK
 }
 
-func cmdRecord(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
+func cmdRecord(args []string, stdin io.Reader, stdout, stderr io.Writer, activePolicy epvp.Policy, policyActive bool) int {
 	// Strict '--' delimiter separation prevents child command flags from colliding with tinmind flags.
 	flagArgs, childArgs := splitDashDash(args)
 
@@ -190,20 +214,31 @@ func cmdRecord(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		return renderTraceErr(stderr, err, *asJSON, *showWhy)
 	}
 
+	var blockedEnv []string
+	if policyActive {
+		blockedEnv = activePolicy.BlockedEnvKeys
+	}
 	res, err := ptyrec.Record(context.Background(), childArgs, ptyrec.Options{
-		TraceDir:    dir,
-		TraceID:     *sessionID,
-		Format:      *format,
-		Stdin:       stdin,
-		Stdout:      stdout,
-		RecordStdin: *recordStdin,
+		TraceDir:       dir,
+		TraceID:        *sessionID,
+		Format:         *format,
+		BlockedEnvKeys: blockedEnv,
+		Stdin:          stdin,
+		Stdout:         stdout,
+		RecordStdin:    *recordStdin,
 	})
 	if err != nil {
 		return renderTraceErr(stderr, err, *asJSON, *showWhy)
 	}
 
 	// Best-effort non-blocking FIFO prune after recording completes.
-	_, _ = trace.Prune(dir, trace.DefaultQuotaBytes, trace.DefaultRetention)
+	retention := trace.DefaultRetention
+	if policyActive && activePolicy.RetentionDays > 0 {
+		if polRet := time.Duration(activePolicy.RetentionDays) * 24 * time.Hour; polRet < retention {
+			retention = polRet
+		}
+	}
+	_, _ = trace.Prune(dir, trace.DefaultQuotaBytes, retention)
 
 	var receiptPath string
 	if *emitReceipt || strings.TrimSpace(os.Getenv("FABRIAL_SESSION_ID")) != "" {
@@ -240,7 +275,7 @@ func cmdRecord(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	return res.ExitCode
 }
 
-func cmdReplay(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
+func cmdReplay(args []string, stdin io.Reader, stdout, stderr io.Writer, activePolicy epvp.Policy, policyActive bool) int {
 	fs := flag.NewFlagSet("replay", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
 	speed := fs.Float64("speed", 0, "playback speed multiplier (0 = instant, 1.0 = real-time, 2.0 = 2x)")
@@ -277,9 +312,21 @@ func cmdReplay(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 			Tool:           "tinmind",
 			Code:           "TINMIND_NON_TTY_STEP",
 			Summary:        "replay --step requires an interactive terminal (TTY)",
-			RemediationCmd: fmt.Sprintf("tinmind replay %s --speed 0", traceArg),
+			RemediationCmd: fmt.Sprintf("tinmind replay %s --speed 0", safeTraceRemediation(traceArg)),
 			WhyOneLiner:    "Stepped playback waits for interactive Enter keystrokes and fails closed in non-TTY / CI pipes.",
 			ExitCode:       ux.ExitUsageErr,
+		}, *asJSON, *showWhy)
+	}
+
+	useRaw := *unsafeRaw || !*safeANSI
+	if policyActive && activePolicy.StripANSIEscape && useRaw {
+		return renderFixForward(stderr, &ux.FixForwardError{
+			Tool:           "tinmind",
+			Code:           "TINMIND_POLICY_DENY",
+			Summary:        "raw terminal replay (--unsafe-raw-tty / --safe-ansi=false) is denied by BONJOSKI_POLICY_TINMIND",
+			RemediationCmd: fmt.Sprintf("tinmind replay %s", safeTraceRemediation(traceArg)),
+			WhyOneLiner:    "Policy requires strip_ansi_escape=true to neutralize OSC-52, DCS, and Bidi terminal attacks.",
+			ExitCode:       ux.ExitPolicyDeny,
 		}, *asJSON, *showWhy)
 	}
 
@@ -292,7 +339,6 @@ func cmdReplay(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		return renderTraceErr(stderr, err, *asJSON, *showWhy)
 	}
 
-	useRaw := *unsafeRaw || !*safeANSI
 	stats, err := replay.Replay(context.Background(), info, stdout, replay.Options{
 		Speed:        *speed,
 		Step:         *step,
@@ -474,7 +520,7 @@ func cmdInspect(args []string, stdout, stderr io.Writer) int {
 	return ux.ExitOK
 }
 
-func cmdExport(args []string, stdout, stderr io.Writer) int {
+func cmdExport(args []string, stdout, stderr io.Writer, activePolicy epvp.Policy, policyActive bool) int {
 	fs := flag.NewFlagSet("export", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
 	forCoppermind := fs.Bool("for-coppermind", true, "export <=16 MiB ANSI-stripped JSONL for coppermind")
@@ -504,6 +550,18 @@ func cmdExport(args []string, stdout, stderr io.Writer) int {
 	}
 	_ = *forCoppermind
 
+	trimmedOut := strings.TrimSpace(*outPath)
+	if policyActive && !activePolicy.AllowExternalExport && trimmedOut != "" && trimmedOut != "-" {
+		return renderFixForward(stderr, &ux.FixForwardError{
+			Tool:           "tinmind",
+			Code:           "TINMIND_POLICY_DENY",
+			Summary:        "external file export (-o <path>) is denied by BONJOSKI_POLICY_TINMIND (allow_external_export=false)",
+			RemediationCmd: fmt.Sprintf("tinmind export %s -o -", safeTraceRemediation(traceArg)),
+			WhyOneLiner:    "Policy restricts trace export to stdout pipes unless allow_external_export=true.",
+			ExitCode:       ux.ExitPolicyDeny,
+		}, *asJSON, *showWhy)
+	}
+
 	dir, err := resolvePrimaryDir(*traceDir)
 	if err != nil {
 		return renderTraceErr(stderr, err, *asJSON, *showWhy)
@@ -513,56 +571,78 @@ func cmdExport(args []string, stdout, stderr io.Writer) int {
 		return renderTraceErr(stderr, err, *asJSON, *showWhy)
 	}
 
-	var dst io.Writer = stdout
-	var outFile *os.File
-	var outRoot *os.Root
-	trimmedOut := strings.TrimSpace(*outPath)
-	if trimmedOut != "" && trimmedOut != "-" {
-		absOut, err := filepath.Abs(trimmedOut)
-		if err != nil {
-			return renderTraceErr(stderr, err, *asJSON, *showWhy)
-		}
-		parent := filepath.Dir(absOut)
-		base := filepath.Base(absOut)
-		if err := os.MkdirAll(parent, 0o700); err != nil {
-			return renderTraceErr(stderr, err, *asJSON, *showWhy)
-		}
-		outRoot, err = os.OpenRoot(parent)
-		if err != nil {
-			return renderTraceErr(stderr, err, *asJSON, *showWhy)
-		}
-		defer func() { _ = outRoot.Close() }()
-		if fi, serr := outRoot.Lstat(base); serr == nil && fi.Mode()&os.ModeSymlink != 0 {
-			return renderTraceErr(stderr, fmt.Errorf("%w: %s", trace.ErrSymlinkRefused, absOut), *asJSON, *showWhy)
-		}
-		outFile, err = outRoot.OpenFile(base, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o600)
-		if err != nil {
-			return renderTraceErr(stderr, err, *asJSON, *showWhy)
-		}
-		defer func() { _ = outFile.Close() }()
-		dst = outFile
+	maxBytes := trace.CoppermindMaxTraceBytes
+	if policyActive && activePolicy.MaxTraceBytes > 0 && activePolicy.MaxTraceBytes < maxBytes {
+		maxBytes = activePolicy.MaxTraceBytes
 	}
 
-	written, count, err := trace.ExportForCoppermind(info, dst)
+	if trimmedOut == "" || trimmedOut == "-" {
+		_, _, err := trace.ExportForCoppermindWithLimit(info, stdout, maxBytes)
+		if err != nil {
+			return renderTraceErr(stderr, err, *asJSON, *showWhy)
+		}
+		return ux.ExitOK
+	}
+
+	absOut, err := filepath.Abs(trimmedOut)
 	if err != nil {
 		return renderTraceErr(stderr, err, *asJSON, *showWhy)
 	}
-	if outFile != nil {
-		if *asJSON {
-			_ = json.NewEncoder(stdout).Encode(map[string]any{
-				"trace_id":      info.ID,
-				"output_path":   *outPath,
-				"events":        count,
-				"bytes_written": written,
-			})
-		} else {
-			_, _ = fmt.Fprintf(stdout, "Exported %s (%d events, %d bytes) -> %s\n", info.ID, count, written, *outPath)
+	parent := filepath.Dir(absOut)
+	base := filepath.Base(absOut)
+	if err := os.MkdirAll(parent, 0o700); err != nil {
+		return renderTraceErr(stderr, err, *asJSON, *showWhy)
+	}
+	outRoot, err := os.OpenRoot(parent)
+	if err != nil {
+		return renderTraceErr(stderr, err, *asJSON, *showWhy)
+	}
+	defer func() { _ = outRoot.Close() }()
+	if fi, serr := outRoot.Lstat(base); serr == nil {
+		if fi.Mode()&os.ModeSymlink != 0 {
+			return renderTraceErr(stderr, fmt.Errorf("%w: %s", trace.ErrSymlinkRefused, absOut), *asJSON, *showWhy)
 		}
+		if !fi.Mode().IsRegular() {
+			return renderTraceErr(stderr, fmt.Errorf("%s is not a regular file", absOut), *asJSON, *showWhy)
+		}
+	}
+	tmpName := fmt.Sprintf("%s.tmp.%d.%d.%d", base, os.Getpid(), time.Now().UnixNano(), atomicTmpSeq.Add(1))
+	tmpFile, err := outRoot.OpenFile(tmpName, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+	if err != nil {
+		return renderTraceErr(stderr, err, *asJSON, *showWhy)
+	}
+	written, count, expErr := trace.ExportForCoppermindWithLimit(info, tmpFile, maxBytes)
+	chErr := tmpFile.Chmod(0o600)
+	cErr := tmpFile.Close()
+	if expErr != nil || chErr != nil || cErr != nil {
+		_ = outRoot.Remove(tmpName)
+		if expErr != nil {
+			return renderTraceErr(stderr, expErr, *asJSON, *showWhy)
+		}
+		if chErr != nil {
+			return renderTraceErr(stderr, chErr, *asJSON, *showWhy)
+		}
+		return renderTraceErr(stderr, cErr, *asJSON, *showWhy)
+	}
+	if err := outRoot.Rename(tmpName, base); err != nil {
+		_ = outRoot.Remove(tmpName)
+		return renderTraceErr(stderr, err, *asJSON, *showWhy)
+	}
+
+	if *asJSON {
+		_ = json.NewEncoder(stdout).Encode(map[string]any{
+			"trace_id":      info.ID,
+			"output_path":   *outPath,
+			"events":        count,
+			"bytes_written": written,
+		})
+	} else {
+		_, _ = fmt.Fprintf(stdout, "Exported %s (%d events, %d bytes) -> %s\n", info.ID, count, written, *outPath)
 	}
 	return ux.ExitOK
 }
 
-func cmdPrune(args []string, stdout, stderr io.Writer) int {
+func cmdPrune(args []string, stdout, stderr io.Writer, activePolicy epvp.Policy, policyActive bool) int {
 	fs := flag.NewFlagSet("prune", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
 	maxMB := fs.Int64("max-mb", 500, "maximum total trace storage in MiB")
@@ -583,11 +663,15 @@ func cmdPrune(args []string, stdout, stderr io.Writer) int {
 	if err != nil {
 		return renderTraceErr(stderr, err, *asJSON, *showWhy)
 	}
+	days := *maxDays
+	if policyActive && activePolicy.RetentionDays > 0 && (days <= 0 || days > activePolicy.RetentionDays) {
+		days = activePolicy.RetentionDays
+	}
 	var res *trace.PruneResult
 	if *dryRun {
-		res, err = trace.PruneDryRun(dir, *maxMB*1024*1024, time.Duration(*maxDays)*24*time.Hour)
+		res, err = trace.PruneDryRun(dir, *maxMB*1024*1024, time.Duration(days)*24*time.Hour)
 	} else {
-		res, err = trace.Prune(dir, *maxMB*1024*1024, time.Duration(*maxDays)*24*time.Hour)
+		res, err = trace.Prune(dir, *maxMB*1024*1024, time.Duration(days)*24*time.Hour)
 	}
 	if err != nil {
 		return renderTraceErr(stderr, err, *asJSON, *showWhy)
@@ -1055,13 +1139,13 @@ func cmdVerify(args []string, stdout, stderr io.Writer) int {
 
 	if *asJSON {
 		_ = json.NewEncoder(stdout).Encode(map[string]any{
-			"verified":      true,
-			"trace_id":      info.ID,
-			"sha512":        actualSHA,
-			"receipt_id":    stmt.Predicate.ReceiptID,
-			"receipt_path":  rcptPath,
-			"predicate":     stmt.PredicateType,
-			"signer_keyid":  verifiedKeyID,
+			"verified":     true,
+			"trace_id":     info.ID,
+			"sha512":       actualSHA,
+			"receipt_id":   stmt.Predicate.ReceiptID,
+			"receipt_path": rcptPath,
+			"predicate":    stmt.PredicateType,
+			"signer_keyid": verifiedKeyID,
 		})
 		return ux.ExitOK
 	}
@@ -1094,12 +1178,12 @@ func cmdCompletion(args []string, stdout, stderr io.Writer) int {
 	if strings.TrimSpace(shellArg) == "" {
 		return renderUsageErr(stderr, "TINMIND_MISSING_SHELL", "shell argument required (bash, zsh, or fish)", "tinmind completion zsh", *asJSON, *showWhy)
 	}
-	cmds := "record replay list inspect export verify debrief prune doctor completion version"
+	cmds := "record replay list inspect export verify debrief prune doctor policy completion version"
 	switch strings.ToLower(strings.TrimSpace(shellArg)) {
 	case "bash":
 		_, _ = fmt.Fprintf(stdout, "# bash completion for tinmind\n_tinmind_completions() {\n  local cur=\"${COMP_WORDS[COMP_CWORD]}\"\n  if [[ ${COMP_CWORD} -eq 1 ]]; then\n    COMPREPLY=( $(compgen -W \"%s --help --version\" -- \"${cur}\") )\n    return 0\n  fi\n}\ncomplete -F _tinmind_completions tinmind\n", cmds)
 	case "zsh":
-		_, _ = fmt.Fprintf(stdout, "#compdef tinmind\n_tinmind() {\n  local -a cmds\n  cmds=(record replay list inspect export verify debrief prune doctor completion version)\n  if (( CURRENT == 2 )); then\n    _describe 'command' cmds\n  fi\n}\ncompdef _tinmind tinmind\n")
+		_, _ = fmt.Fprintf(stdout, "#compdef tinmind\n_tinmind() {\n  local -a cmds\n  cmds=(record replay list inspect export verify debrief prune doctor policy completion version)\n  if (( CURRENT == 2 )); then\n    _describe 'command' cmds\n  fi\n}\ncompdef _tinmind tinmind\n")
 	case "fish":
 		_, _ = fmt.Fprintln(stdout, "# fish completion for tinmind\ncomplete -c tinmind -f")
 		for _, c := range strings.Fields(cmds) {
@@ -1541,6 +1625,13 @@ func renderTraceErr(w io.Writer, err error, asJSON, showWhy bool) int {
 		ff.ExitCode = ux.ExitPolicyDeny
 	}
 	return renderFixForward(w, ff, asJSON, showWhy)
+}
+
+func safeTraceRemediation(traceArg string) string {
+	if ux.ValidateRemediationToken(traceArg) {
+		return traceArg
+	}
+	return "<trace-id>"
 }
 
 func renderFixForward(w io.Writer, ff *ux.FixForwardError, asJSON, showWhy bool) int {

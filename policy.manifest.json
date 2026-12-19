@@ -1,0 +1,120 @@
+{
+  "$schema": "https://bonjoski.dev/schemas/ppms-v1.json",
+  "manifest_version": "1.0",
+  "epvp_version": "1.0",
+  "tool": "tinmind",
+  "display_name": "Tinmind PTY Flight Recorder & Replay",
+  "version": "0.3.1",
+  "description": "Sovereign local PTY flight recorder, pre-disk secret redactor, Safe-ANSI replay, and compound chain debrief engine.",
+  "category": "observability",
+  "documentation_url": "https://github.com/bonjoski/tinmind/blob/main/README.md",
+  "schema": {
+    "type": "object",
+    "required": [
+      "fail_closed_redaction",
+      "strip_ansi_escape"
+    ],
+    "additionalProperties": false,
+    "properties": {
+      "fail_closed_redaction": {
+        "type": "boolean",
+        "default": true,
+        "description": "Enforce pre-disk credential, PEM, and high-entropy secret scrubbing fail-closed",
+        "merge_strategy": "fail_closed_or",
+        "ui": {
+          "widget": "checkbox",
+          "label": "Fail-Closed Redaction"
+        }
+      },
+      "max_trace_bytes": {
+        "type": "integer",
+        "minimum": 65536,
+        "maximum": 134217728,
+        "default": 16777216,
+        "description": "Maximum exported JSONL trace size in bytes",
+        "merge_strategy": "min",
+        "ui": {
+          "widget": "number",
+          "label": "Max Trace Bytes"
+        }
+      },
+      "strip_ansi_escape": {
+        "type": "boolean",
+        "default": true,
+        "description": "Strip OSC-52, DCS, C1, and Unicode Bidi escapes on trace storage and replay (blocks --unsafe-raw-tty)",
+        "merge_strategy": "fail_closed_or",
+        "ui": {
+          "widget": "checkbox",
+          "label": "Strip ANSI Escapes"
+        }
+      },
+      "retention_days": {
+        "type": "integer",
+        "minimum": 1,
+        "maximum": 365,
+        "default": 30,
+        "description": "Maximum rolling retention window in days for recorded traces",
+        "merge_strategy": "min",
+        "ui": {
+          "widget": "number",
+          "label": "Retention Days"
+        }
+      },
+      "blocked_env_keys": {
+        "type": "array",
+        "items": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_*]{1,128}$"
+        },
+        "default": [
+          "*_TOKEN",
+          "*_KEY",
+          "*_SECRET"
+        ],
+        "description": "Glob patterns of environment variable keys stripped and scrubbed during PTY recording",
+        "merge_strategy": "union",
+        "ui": {
+          "widget": "tag_list",
+          "label": "Blocked Env Keys"
+        }
+      },
+      "allow_external_export": {
+        "type": "boolean",
+        "default": false,
+        "description": "Allow exporting traces to external file paths via -o <path> (false restricts export to stdout pipes)",
+        "merge_strategy": "fail_closed_and",
+        "ui": {
+          "widget": "checkbox",
+          "label": "Allow External Export"
+        }
+      }
+    }
+  },
+  "defaults": {
+    "baseline": {
+      "fail_closed_redaction": true,
+      "max_trace_bytes": 16777216,
+      "strip_ansi_escape": true,
+      "retention_days": 30,
+      "blocked_env_keys": [
+        "*_TOKEN",
+        "*_KEY",
+        "*_SECRET"
+      ],
+      "allow_external_export": false
+    },
+    "hardened": {
+      "fail_closed_redaction": true,
+      "max_trace_bytes": 8388608,
+      "strip_ansi_escape": true,
+      "retention_days": 7,
+      "blocked_env_keys": [
+        "*_TOKEN",
+        "*_KEY",
+        "*_SECRET",
+        "*_PASSWORD"
+      ],
+      "allow_external_export": false
+    }
+  }
+}

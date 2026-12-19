@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/bonjoski/tinmind/pkg/correlate"
+	"github.com/bonjoski/tinmind/pkg/epvp"
 	"github.com/bonjoski/tinmind/pkg/trace"
 	"github.com/bonjoski/tinmind/pkg/ux"
 )
@@ -33,7 +34,7 @@ func (s *stringSliceFlag) Set(val string) error {
 	return nil
 }
 
-func cmdDebrief(args []string, stdout, stderr io.Writer) int {
+func cmdDebrief(args []string, stdout, stderr io.Writer, activePolicy epvp.Policy, policyActive bool) int {
 	fs := flag.NewFlagSet("debrief", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
 
@@ -98,6 +99,18 @@ func cmdDebrief(args []string, stdout, stderr io.Writer) int {
 	}
 	if *maxEvents <= 0 {
 		return renderUsageErr(stderr, "TINMIND_INVALID_MAX_EVENTS", fmt.Sprintf("invalid --max-events %d (must be >= 1)", *maxEvents), "tinmind debrief --last-session --max-events 30", *asJSON, *showWhy)
+	}
+
+	trimmedOut := strings.TrimSpace(*outPath)
+	if policyActive && !activePolicy.AllowExternalExport && trimmedOut != "" && trimmedOut != "-" {
+		return renderFixForward(stderr, &ux.FixForwardError{
+			Tool:           "tinmind",
+			Code:           "TINMIND_POLICY_DENY",
+			Summary:        "external debrief report write (-o <path>) is denied by BONJOSKI_POLICY_TINMIND (allow_external_export=false)",
+			RemediationCmd: "tinmind debrief --last-session --json",
+			WhyOneLiner:    "Policy restricts external file outputs unless allow_external_export=true.",
+			ExitCode:       ux.ExitPolicyDeny,
+		}, *asJSON, *showWhy)
 	}
 
 	engine, err := correlate.NewEngine(correlate.EngineOptions{
@@ -170,7 +183,6 @@ func cmdDebrief(args []string, stdout, stderr io.Writer) int {
 		return renderDebriefErr(stderr, err, *asJSON, *showWhy)
 	}
 
-	trimmedOut := strings.TrimSpace(*outPath)
 	if trimmedOut != "" && trimmedOut != "-" {
 		if err := writeDebriefReportAtomic(trimmedOut, report); err != nil {
 			return renderDebriefErr(stderr, err, *asJSON, *showWhy)

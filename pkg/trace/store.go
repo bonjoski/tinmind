@@ -690,6 +690,15 @@ func ReadEvents(info *TraceInfo) ([]Event, error) {
 // ExportForCoppermind writes a clean, ANSI-stripped, secret-redacted uncompressed JSONL stream
 // strictly bounded by CoppermindMaxTraceBytes (16 MiB) for `coppermind ingest-flightdeck`.
 func ExportForCoppermind(info *TraceInfo, out io.Writer) (int64, int, error) {
+	return ExportForCoppermindWithLimit(info, out, CoppermindMaxTraceBytes)
+}
+
+// ExportForCoppermindWithLimit writes a clean, ANSI-stripped, secret-redacted uncompressed JSONL stream
+// strictly bounded by maxBytes (defaults to CoppermindMaxTraceBytes when <= 0).
+func ExportForCoppermindWithLimit(info *TraceInfo, out io.Writer, maxBytes int64) (int64, int, error) {
+	if maxBytes <= 0 {
+		maxBytes = CoppermindMaxTraceBytes
+	}
 	var written int64
 	var count int
 	err := StreamEvents(info, DefaultMaxDecompressedBytes, func(ev Event) error {
@@ -716,8 +725,8 @@ func ExportForCoppermind(info *TraceInfo, out io.Writer) (int64, int, error) {
 			return err
 		}
 		raw = append(raw, '\n')
-		if written+int64(len(raw)) > CoppermindMaxTraceBytes {
-			return fmt.Errorf("export truncated at Coppermind 16 MiB cap (%d events written)", count)
+		if written+int64(len(raw)) > maxBytes {
+			return fmt.Errorf("export truncated at %d byte cap (%d events written)", maxBytes, count)
 		}
 		n, err := out.Write(raw)
 		written += int64(n)

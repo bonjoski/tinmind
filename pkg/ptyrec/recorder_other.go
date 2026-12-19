@@ -11,15 +11,16 @@ import (
 )
 
 type Options struct {
-	TraceDir     string
-	TraceID      string
-	Format       string
-	RingBytes    int
-	WorkDir      string
-	ExtraSecrets []string
-	Stdin        io.Reader
-	Stdout       io.Writer
-	RecordStdin  bool
+	TraceDir       string
+	TraceID        string
+	Format         string
+	RingBytes      int
+	WorkDir        string
+	ExtraSecrets   []string
+	BlockedEnvKeys []string
+	Stdin          io.Reader
+	Stdout         io.Writer
+	RecordStdin    bool
 }
 
 type Result struct {

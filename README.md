@@ -102,7 +102,15 @@ tinmind debrief --last-session \
 
 See [docs/use-cases/05-session-debrief-and-compound-chains.md](docs/use-cases/05-session-debrief-and-compound-chains.md) for the compound chain rules (`TM-CHAIN-DOWNGRADE`, `TM-CHAIN-SECRET-LEAK`, `TM-CHAIN-DEP-DRIFT`), `DebriefReport` JSON schema, and zero-plaintext salted `HMAC-SHA512` fingerprint guarantees.
 
-### 5. Inspect, Verify & Prune Local Storage
+### 5. PPMS v1 Policy Manifest & EPVP 1.0 Validation
+
+```bash
+# Emit Tinmind's canonical PPMS v1 manifest or validate EPVP 1.0 policy envelopes via stdin
+tinmind policy manifest --json
+echo '{"protocol_version":"1.0","tool":"tinmind","policy":{"fail_closed_redaction":true,"strip_ansi_escape":true}}' | tinmind policy validate --stdin
+```
+
+### 6. Inspect, Verify & Prune Local Storage
 
 ```bash
 tinmind inspect latest --failures-only --json

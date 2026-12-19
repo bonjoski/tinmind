@@ -24,15 +24,16 @@ import (
 
 // Options configures a single PTY recording session.
 type Options struct {
-	TraceDir     string
-	TraceID      string
-	Format       string // "zstd" or "jsonl"
-	RingBytes    int    // Defaults to 16 MiB
-	WorkDir      string
-	ExtraSecrets []string
-	Stdin        io.Reader
-	Stdout       io.Writer
-	RecordStdin  bool // Disabled by default to avoid recording password prompts unnecessarily
+	TraceDir       string
+	TraceID        string
+	Format         string // "zstd" or "jsonl"
+	RingBytes      int    // Defaults to 16 MiB
+	WorkDir        string
+	ExtraSecrets   []string
+	BlockedEnvKeys []string
+	Stdin          io.Reader
+	Stdout         io.Writer
+	RecordStdin    bool // Disabled by default to avoid recording password prompts unnecessarily
 }
 
 // Result returns the recorded trace summary and child exit status.
@@ -59,11 +60,15 @@ func Record(ctx context.Context, args []string, opts Options) (*Result, error) {
 	}
 	repoName := detectRepoName(cwd)
 
+	filteredEnv, blockedSecrets := filterBlockedEnv(os.Environ(), opts.BlockedEnvKeys)
+	extraSecrets := append([]string(nil), opts.ExtraSecrets...)
+	extraSecrets = append(extraSecrets, blockedSecrets...)
+
 	tw, err := trace.NewWriter(trace.WriterOptions{
 		TraceDir:     opts.TraceDir,
 		TraceID:      opts.TraceID,
 		Format:       opts.Format,
-		ExtraSecrets: opts.ExtraSecrets,
+		ExtraSecrets: extraSecrets,
 	})
 	if err != nil {
 		return nil, err
@@ -103,7 +108,7 @@ func Record(ctx context.Context, args []string, opts Options) (*Result, error) {
 
 	cmd := exec.CommandContext(ctx, args[0], args[1:]...)
 	cmd.Dir = cwd
-	cmd.Env = append(os.Environ(), "TINMIND_SESSION_ID="+tw.TraceID())
+	cmd.Env = append(filteredEnv, "TINMIND_SESSION_ID="+tw.TraceID())
 
 	// Start child in a new PTY + session (Setsid + Setctty isolates child PGID).
 	ptmx, err := pty.Start(cmd)
