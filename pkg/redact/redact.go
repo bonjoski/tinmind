@@ -4,10 +4,11 @@ import (
 	"crypto/hmac"
 	"crypto/sha512"
 	"encoding/hex"
-	"math"
 	"regexp"
 	"strings"
 	"unicode"
+
+	kitredact "github.com/bonjoski/kit/redact"
 )
 
 const (
@@ -315,25 +316,9 @@ func shouldRedactByEntropy(tok string, threshold float64) bool {
 	return ShannonEntropy(tok) > threshold
 }
 
-// ShannonEntropy computes Shannon entropy in bits per byte.
+// ShannonEntropy computes Shannon entropy in bits per rune via github.com/bonjoski/kit/redact.
 func ShannonEntropy(s string) float64 {
-	if len(s) == 0 {
-		return 0
-	}
-	var counts [256]int
-	for i := 0; i < len(s); i++ {
-		counts[s[i]]++
-	}
-	n := float64(len(s))
-	var ent float64
-	for _, c := range counts {
-		if c == 0 {
-			continue
-		}
-		p := float64(c) / n
-		ent -= p * math.Log2(p)
-	}
-	return ent
+	return kitredact.ShannonEntropy(s)
 }
 
 // SafeANSI strips dangerous terminal escape sequences (OSC including OSC-52 clipboard writes,

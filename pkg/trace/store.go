@@ -3,6 +3,7 @@ package trace
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"crypto/rand"
 	"crypto/sha512"
 	"encoding/hex"
@@ -12,7 +13,6 @@ import (
 	"io"
 	"os"
 	"path/filepath"
-	"runtime"
 	"sort"
 	"strings"
 	"sync"
@@ -814,29 +814,14 @@ func pruneWithOptions(traceDir string, maxBytes int64, maxAge time.Duration, dry
 	defer func() { _ = root.Close() }()
 
 	if !dryRun {
-		// Non-blocking lock so N=8 parallel subagents never contend on pruning.
-		// Retry transient ENOENT from concurrent Darwin APFS openat(O_CREAT|O_NOFOLLOW) races.
-		var lockFile *os.File
-		for attempt := 0; attempt < 5; attempt++ {
-			lockFile, err = root.OpenFile(".prune.lock", os.O_CREATE|os.O_RDWR, 0o600)
-			if err == nil || !errors.Is(err, os.ErrNotExist) {
-				break
-			}
-			runtime.Gosched()
+		unlock, busy, lErr := acquirePruneLock(context.Background(), traceDir)
+		if lErr != nil {
+			return nil, lErr
 		}
-		if err != nil {
-			return nil, err
-		}
-		defer func() { _ = lockFile.Close() }()
-
-		acquired, err := tryNonBlockingLock(lockFile)
-		if err != nil {
-			return nil, err
-		}
-		if !acquired {
+		if busy {
 			return &PruneResult{SkippedLock: true}, nil
 		}
-		defer unlockFile(lockFile)
+		defer unlock()
 	}
 
 	entries, err := os.ReadDir(traceDir)

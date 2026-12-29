@@ -2,14 +2,15 @@
 
 package trace
 
-import "os"
+import (
+	"context"
+	"os"
+)
 
 func verifyDirOwnership(_ string, _ os.FileInfo) error {
 	return nil
 }
 
-func tryNonBlockingLock(_ *os.File) (bool, error) {
-	return true, nil
+func acquirePruneLock(_ context.Context, _ string) (unlock func(), busy bool, err error) {
+	return func() {}, false, nil
 }
-
-func unlockFile(_ *os.File) {}

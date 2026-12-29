@@ -3,11 +3,15 @@
 package trace
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
+	"runtime"
 	"syscall"
 
-	"golang.org/x/sys/unix"
+	"github.com/bonjoski/kit/uds"
 )
 
 func verifyDirOwnership(path string, fi os.FileInfo) error {
@@ -25,21 +29,29 @@ func verifyDirOwnership(path string, fi os.FileInfo) error {
 	return nil
 }
 
-// tryNonBlockingLock attempts an exclusive non-blocking flock on f.
-// Returns (true, nil) if acquired, (false, nil) if already locked by another process.
-func tryNonBlockingLock(f *os.File) (bool, error) {
-	err := unix.Flock(int(f.Fd()), unix.LOCK_EX|unix.LOCK_NB)
-	if err == nil {
-		return true, nil
+func acquirePruneLock(ctx context.Context, traceDir string) (unlock func(), busy bool, err error) {
+	lockPath := filepath.Join(traceDir, ".prune.lock")
+	var lock *uds.FileLock
+	// Retry transient ENOENT from concurrent Darwin APFS openat(O_CREAT|O_NOFOLLOW) races.
+	for attempt := 0; attempt < 5; attempt++ {
+		lock, err = uds.LockFile(ctx, lockPath, uds.LockOptions{NonBlocking: true})
+		if err == nil || !errors.Is(err, os.ErrNotExist) {
+			break
+		}
+		runtime.Gosched()
 	}
-	if err == unix.EWOULDBLOCK || err == unix.EAGAIN {
-		return false, nil
+	if errors.Is(err, uds.ErrLockBusy) {
+		return nil, true, nil
 	}
-	return false, err
-}
-
-func unlockFile(f *os.File) {
-	if f != nil {
-		_ = unix.Flock(int(f.Fd()), unix.LOCK_UN)
+	if err != nil {
+		switch {
+		case errors.Is(err, uds.ErrSymlink):
+			return nil, false, fmt.Errorf("%w: %w", ErrSymlinkRefused, err)
+		case errors.Is(err, uds.ErrPermTooOpen):
+			return nil, false, fmt.Errorf("%w: %w", ErrUnsafeTraceDir, err)
+		default:
+			return nil, false, err
+		}
 	}
+	return func() { _ = lock.Unlock() }, false, nil
 }

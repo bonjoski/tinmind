@@ -272,3 +272,18 @@ func FuzzValidateBytes(f *testing.F) {
 		}
 	})
 }
+
+func TestEPVP_UnknownFieldKeyNotEchoed(t *testing.T) {
+	unknownKey := "custom_secret_key_probe_445566"
+	_, _, err := LoadFromEnvValue(`{"fail_closed_redaction":true,"strip_ansi_escape":true,"`+unknownKey+`":true}`, true)
+	if err == nil {
+		t.Fatal("expected unknown field error")
+	}
+	if strings.Contains(err.Error(), unknownKey) {
+		t.Fatalf("error leaked unknown field key %q: %v", unknownKey, err)
+	}
+	resp := ValidateBytes([]byte(`{"protocol_version":"1.0","tool":"tinmind","policy":{"fail_closed_redaction":true,"strip_ansi_escape":true,"` + unknownKey + `":true}}`))
+	if resp.Valid || len(resp.Errors) == 0 || resp.Errors[0].Field != "policy" {
+		t.Fatalf("expected Field=policy on UNKNOWN_FIELD, got %+v", resp)
+	}
+}
