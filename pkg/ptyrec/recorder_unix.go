@@ -14,6 +14,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -129,6 +130,7 @@ func Record(ctx context.Context, args []string, opts Options) (*Result, error) {
 		stdinFile = f
 	}
 
+	stopWinch := func() {}
 	if stdinFile != nil && term.IsTerminal(int(stdinFile.Fd())) {
 		fd := int(stdinFile.Fd())
 		if cols, rows, szErr := term.GetSize(fd); szErr == nil {
@@ -147,38 +149,80 @@ func Record(ctx context.Context, args []string, opts Options) (*Result, error) {
 		}
 
 		winchCh := make(chan os.Signal, 2)
+		winchDone := make(chan struct{})
+		winchExited := make(chan struct{})
 		signal.Notify(winchCh, syscall.SIGWINCH)
-		defer signal.Stop(winchCh)
+		var winchOnce sync.Once
+		stopWinch = func() {
+			winchOnce.Do(func() {
+				signal.Stop(winchCh)
+				close(winchDone)
+				<-winchExited
+			})
+		}
+		defer stopWinch()
 		go func() {
-			for range winchCh {
-				if cols, rows, err := term.GetSize(fd); err == nil {
-					_ = pty.Setsize(ptmx, &pty.Winsize{Cols: uint16(cols), Rows: uint16(rows)})
-					ring.Push(trace.Event{
-						TS:   time.Now().UTC(),
-						Type: trace.TypeResize,
-						Cols: uint16(cols),
-						Rows: uint16(rows),
-					})
+			defer close(winchExited)
+			for {
+				select {
+				case <-winchDone:
+					return
+				default:
+				}
+				select {
+				case <-winchDone:
+					return
+				case <-winchCh:
+					if cols, rows, err := term.GetSize(fd); err == nil {
+						_ = pty.Setsize(ptmx, &pty.Winsize{Cols: uint16(cols), Rows: uint16(rows)})
+						ring.Push(trace.Event{
+							TS:   time.Now().UTC(),
+							Type: trace.TypeResize,
+							Cols: uint16(cols),
+							Rows: uint16(rows),
+						})
+					}
 				}
 			}
 		}()
 	}
 
 	// Forward SIGINT / SIGTERM strictly to the recorded child process group (-pid).
+	var childReaped atomic.Bool
 	sigCh := make(chan os.Signal, 2)
 	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
+	sigStopCh := make(chan struct{})
 	sigDone := make(chan struct{})
+	var sigStopOnce sync.Once
+	stopSignals := func() {
+		sigStopOnce.Do(func() {
+			signal.Stop(sigCh)
+			close(sigStopCh)
+			<-sigDone
+		})
+	}
+	defer stopSignals()
 	go func() {
 		defer close(sigDone)
-		for sig := range sigCh {
-			if cmd.Process != nil {
-				if sysSig, ok := sig.(syscall.Signal); ok {
-					ring.Push(trace.Event{
-						TS:   time.Now().UTC(),
-						Type: trace.TypeSignal,
-						Data: sysSig.String(),
-					})
-					_ = syscall.Kill(-cmd.Process.Pid, sysSig)
+		for {
+			select {
+			case <-sigStopCh:
+				return
+			default:
+			}
+			select {
+			case <-sigStopCh:
+				return
+			case sig := <-sigCh:
+				if !childReaped.Load() && cmd.Process != nil && cmd.Process.Pid > 0 {
+					if sysSig, ok := sig.(syscall.Signal); ok {
+						ring.Push(trace.Event{
+							TS:   time.Now().UTC(),
+							Type: trace.TypeSignal,
+							Data: sysSig.String(),
+						})
+						_ = syscall.Kill(-cmd.Process.Pid, sysSig)
+					}
 				}
 			}
 		}
@@ -244,9 +288,9 @@ func Record(ctx context.Context, args []string, opts Options) (*Result, error) {
 	}()
 
 	waitErr := cmd.Wait()
-	signal.Stop(sigCh)
-	close(sigCh)
-	<-sigDone
+	childReaped.Store(true)
+	stopSignals()
+	stopWinch()
 	// Allow the PTY reader goroutine to drain any buffered child output until slave-close EOF/EIO.
 	// Only force-close ptmx after a bounded grace period if a detached grandchild holds the slave fd open.
 	select {

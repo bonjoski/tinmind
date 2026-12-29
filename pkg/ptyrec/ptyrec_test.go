@@ -3,11 +3,16 @@ package ptyrec
 import (
 	"bytes"
 	"context"
+	"fmt"
+	"os"
+	"runtime"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
 	"github.com/bonjoski/tinmind/pkg/trace"
+	"github.com/creack/pty"
 )
 
 func TestRecordCapturesStdoutAndExitCode(t *testing.T) {
@@ -79,4 +84,107 @@ func BenchmarkPTYRingWrite(b *testing.B) {
 	b.StopTimer()
 	rb.Close()
 	<-done
+}
+
+func TestRecord_RepeatedNoGoroutineLeak(t *testing.T) {
+	dir := t.TempDir()
+	var out bytes.Buffer
+	if _, err := Record(context.Background(), []string{"/bin/sh", "-c", "echo warmup"}, Options{
+		TraceDir: dir,
+		TraceID:  "tm-20261229-leak0",
+		Format:   trace.FormatJSONL,
+		Stdout:   &out,
+	}); err != nil {
+		t.Fatalf("warmup Record: %v", err)
+	}
+
+	runtime.GC()
+	baseline := runtime.NumGoroutine()
+
+	for i := 1; i <= 5; i++ {
+		out.Reset()
+		id := fmt.Sprintf("tm-20261229-leak%d", i)
+		if _, err := Record(context.Background(), []string{"/bin/sh", "-c", "echo ok"}, Options{
+			TraceDir: dir,
+			TraceID:  id,
+			Format:   trace.FormatJSONL,
+			Stdout:   &out,
+		}); err != nil {
+			t.Fatalf("Record %d: %v", i, err)
+		}
+	}
+
+	ticker := time.NewTicker(5 * time.Millisecond)
+	defer ticker.Stop()
+	deadline := time.NewTimer(2 * time.Second)
+	defer deadline.Stop()
+	for {
+		runtime.GC()
+		if runtime.NumGoroutine() <= baseline {
+			return
+		}
+		select {
+		case <-deadline.C:
+			t.Fatalf("goroutine leak after Record: baseline=%d after=%d", baseline, runtime.NumGoroutine())
+		case <-ticker.C:
+		}
+	}
+}
+
+func TestRecord_RepeatedPTYWinchNoGoroutineLeak(t *testing.T) {
+	dir := t.TempDir()
+	var out bytes.Buffer
+
+	runWithPTY := func(traceID string) {
+		t.Helper()
+		master, slave, err := pty.Open()
+		if err != nil {
+			t.Fatalf("pty.Open: %v", err)
+		}
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			_ = syscall.Kill(os.Getpid(), syscall.SIGWINCH)
+		}()
+		_, recErr := Record(context.Background(), []string{"/bin/sh", "-c", "echo tty-ok"}, Options{
+			TraceDir: dir,
+			TraceID:  traceID,
+			Format:   trace.FormatJSONL,
+			Stdin:    slave,
+			Stdout:   &out,
+		})
+		<-done
+		_ = master.Close()
+		_ = slave.Close()
+		if recErr != nil {
+			t.Fatalf("Record(%s): %v", traceID, recErr)
+		}
+	}
+
+	// Warm up runtime signal goroutine and PTY machinery.
+	runWithPTY("tm-20261229-winch0")
+
+	ticker := time.NewTicker(5 * time.Millisecond)
+	defer ticker.Stop()
+	warmDeadline := time.NewTimer(2 * time.Second)
+	defer warmDeadline.Stop()
+	runtime.GC()
+	baseline := runtime.NumGoroutine()
+
+	for i := 1; i <= 5; i++ {
+		out.Reset()
+		runWithPTY(fmt.Sprintf("tm-20261229-winch%d", i))
+	}
+
+	for {
+		runtime.GC()
+		if runtime.NumGoroutine() <= baseline {
+			return
+		}
+		select {
+		case <-warmDeadline.C:
+			t.Fatalf("goroutine leak after PTY SIGWINCH Record: baseline=%d after=%d", baseline, runtime.NumGoroutine())
+		case <-ticker.C:
+		}
+	}
 }
