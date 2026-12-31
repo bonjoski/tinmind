@@ -188,3 +188,26 @@ func TestRecord_RepeatedPTYWinchNoGoroutineLeak(t *testing.T) {
 		}
 	}
 }
+
+func TestRecord_GracefulSignalForwarding(t *testing.T) {
+	dir := t.TempDir()
+	ctx, cancel := context.WithCancel(context.Background())
+	go func() {
+		time.Sleep(100 * time.Millisecond)
+		cancel()
+	}()
+
+	var out bytes.Buffer
+	res, err := Record(ctx, []string{"/bin/sh", "-c", "trap 'echo got-term; exit 42' TERM; sleep 5"}, Options{
+		TraceDir: dir,
+		TraceID:  "tm-20261231-sigterm1",
+		Format:   trace.FormatJSONL,
+		Stdout:   &out,
+	})
+	if err != nil {
+		t.Fatalf("Record returned unexpected error: %v", err)
+	}
+	if res.ExitCode != 42 {
+		t.Fatalf("expected child exit code 42 from SIGTERM trap (not SIGKILL), got %d (out=%q)", res.ExitCode, out.String())
+	}
+}

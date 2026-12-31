@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"os/exec"
 	"os/signal"
@@ -51,16 +52,8 @@ func Record(ctx context.Context, args []string, opts Options) (*Result, error) {
 		return nil, errors.New("command is required after '--'")
 	}
 
-	cwd := opts.WorkDir
-	if strings.TrimSpace(cwd) == "" {
-		var err error
-		cwd, err = os.Getwd()
-		if err != nil {
-			cwd = "."
-		}
-	}
+	cwd := resolveWorkDir(opts.WorkDir)
 	repoName := detectRepoName(cwd)
-
 	filteredEnv, blockedSecrets := filterBlockedEnv(os.Environ(), opts.BlockedEnvKeys)
 	extraSecrets := append([]string(nil), opts.ExtraSecrets...)
 	extraSecrets = append(extraSecrets, blockedSecrets...)
@@ -76,6 +69,87 @@ func Record(ctx context.Context, args []string, opts Options) (*Result, error) {
 	}
 
 	ring := NewRingBuffer(opts.RingBytes)
+	waitFlusher := startRingFlusher(ring, tw)
+
+	cmdStr := formatCommand(args)
+	startTime := time.Now().UTC()
+	ring.Push(trace.Event{
+		TS:      startTime,
+		Type:    trace.TypeSessionStart,
+		Command: cmdStr,
+		Cwd:     cwd,
+		Repo:    repoName,
+	})
+
+	cmd := exec.CommandContext(ctx, args[0], args[1:]...)
+	cmd.Dir = cwd
+	cmd.Env = append(filteredEnv, "TINMIND_SESSION_ID="+tw.TraceID())
+	cmd.Cancel = func() error {
+		if cmd.Process != nil && cmd.Process.Pid > 0 {
+			return syscall.Kill(-cmd.Process.Pid, syscall.SIGTERM)
+		}
+		return nil
+	}
+	cmd.WaitDelay = 5 * time.Second
+
+	// Start child in a new PTY + session (Setsid + Setctty isolates child PGID).
+	ptmx, err := pty.Start(cmd)
+	if err != nil {
+		ring.Close()
+		_ = waitFlusher()
+		_, _, _ = tw.Close()
+		return nil, fmt.Errorf("start pty for %q: %w", args[0], err)
+	}
+	defer func() { _ = ptmx.Close() }()
+
+	stdinFile := resolveStdinFile(opts.Stdin)
+	restoreTTY, stopWinch := setupInteractiveTTY(ptmx, stdinFile, ring)
+	defer restoreTTY()
+	defer stopWinch()
+
+	var childReaped atomic.Bool
+	stopSignals := forwardChildSignals(cmd, ring, &childReaped)
+	defer stopSignals()
+
+	forwardPTYStdin(ptmx, opts.Stdin, stdinFile, opts.RecordStdin, ring)
+
+	outWriter := opts.Stdout
+	if outWriter == nil {
+		outWriter = os.Stdout
+	}
+	readDone, tailBuf := readPTYOutput(ptmx, outWriter, ring)
+
+	waitErr := cmd.Wait()
+	childReaped.Store(true)
+	stopSignals()
+	stopWinch()
+	drainPTYOutput(ptmx, readDone)
+
+	return finalizeRecording(tw, ring, waitFlusher, tailBuf, waitErr, cmdStr, cwd, repoName, startTime)
+}
+
+func resolveWorkDir(workDir string) string {
+	if strings.TrimSpace(workDir) != "" {
+		return workDir
+	}
+	cwd, err := os.Getwd()
+	if err != nil {
+		return "."
+	}
+	return cwd
+}
+
+func resolveStdinFile(stdin io.Reader) *os.File {
+	if stdin == nil {
+		return os.Stdin
+	}
+	if f, ok := stdin.(*os.File); ok {
+		return f
+	}
+	return nil
+}
+
+func startRingFlusher(ring *RingBuffer, tw *trace.Writer) func() error {
 	var flushErrMu sync.Mutex
 	var flushErr error
 	var flushWG sync.WaitGroup
@@ -96,99 +170,92 @@ func Record(ctx context.Context, args []string, opts Options) (*Result, error) {
 			}
 		}
 	}()
-
-	cmdStr := formatCommand(args)
-	startTime := time.Now().UTC()
-	ring.Push(trace.Event{
-		TS:      startTime,
-		Type:    trace.TypeSessionStart,
-		Command: cmdStr,
-		Cwd:     cwd,
-		Repo:    repoName,
-	})
-
-	cmd := exec.CommandContext(ctx, args[0], args[1:]...)
-	cmd.Dir = cwd
-	cmd.Env = append(filteredEnv, "TINMIND_SESSION_ID="+tw.TraceID())
-
-	// Start child in a new PTY + session (Setsid + Setctty isolates child PGID).
-	ptmx, err := pty.Start(cmd)
-	if err != nil {
-		ring.Close()
+	return func() error {
 		flushWG.Wait()
-		_, _, _ = tw.Close()
-		return nil, fmt.Errorf("start pty for %q: %w", args[0], err)
+		flushErrMu.Lock()
+		defer flushErrMu.Unlock()
+		return flushErr
 	}
-	defer func() { _ = ptmx.Close() }()
+}
 
-	// If host stdin is an interactive TTY, mirror size, handle SIGWINCH, and enter raw mode
-	// with guaranteed termios restore on exit.
-	var stdinFile *os.File
-	if opts.Stdin == nil {
-		stdinFile = os.Stdin
-	} else if f, ok := opts.Stdin.(*os.File); ok {
-		stdinFile = f
+func setupInteractiveTTY(ptmx, stdinFile *os.File, ring *RingBuffer) (restoreTTY, stopWinch func()) {
+	noop := func() {}
+	if stdinFile == nil || !term.IsTerminal(int(stdinFile.Fd())) {
+		return noop, noop
+	}
+	fd := int(stdinFile.Fd())
+	if cols, rows, szErr := term.GetSize(fd); szErr == nil {
+		uCols, uRows := clampTermSize(cols, rows)
+		_ = pty.Setsize(ptmx, &pty.Winsize{Cols: uCols, Rows: uRows})
+		ring.Push(trace.Event{
+			TS:   time.Now().UTC(),
+			Type: trace.TypeResize,
+			Cols: uCols,
+			Rows: uRows,
+		})
 	}
 
-	stopWinch := func() {}
-	if stdinFile != nil && term.IsTerminal(int(stdinFile.Fd())) {
-		fd := int(stdinFile.Fd())
-		if cols, rows, szErr := term.GetSize(fd); szErr == nil {
-			_ = pty.Setsize(ptmx, &pty.Winsize{Cols: uint16(cols), Rows: uint16(rows)})
-			ring.Push(trace.Event{
-				TS:   time.Now().UTC(),
-				Type: trace.TypeResize,
-				Cols: uint16(cols),
-				Rows: uint16(rows),
-			})
-		}
+	restoreTTY = noop
+	if oldState, rawErr := term.MakeRaw(fd); rawErr == nil {
+		restoreTTY = func() { _ = term.Restore(fd, oldState) }
+	}
 
-		oldState, rawErr := term.MakeRaw(fd)
-		if rawErr == nil {
-			defer func() { _ = term.Restore(fd, oldState) }()
-		}
+	winchCh := make(chan os.Signal, 2)
+	winchDone := make(chan struct{})
+	winchExited := make(chan struct{})
+	signal.Notify(winchCh, syscall.SIGWINCH)
+	var winchOnce sync.Once
+	stopWinch = func() {
+		winchOnce.Do(func() {
+			signal.Stop(winchCh)
+			close(winchDone)
+			<-winchExited
+		})
+	}
+	go watchWinch(ptmx, fd, ring, winchCh, winchDone, winchExited)
+	return restoreTTY, stopWinch
+}
 
-		winchCh := make(chan os.Signal, 2)
-		winchDone := make(chan struct{})
-		winchExited := make(chan struct{})
-		signal.Notify(winchCh, syscall.SIGWINCH)
-		var winchOnce sync.Once
-		stopWinch = func() {
-			winchOnce.Do(func() {
-				signal.Stop(winchCh)
-				close(winchDone)
-				<-winchExited
-			})
+func clampTermSize(cols, rows int) (uint16, uint16) {
+	clamp := func(v int) uint16 {
+		if v <= 0 {
+			return 0
 		}
-		defer stopWinch()
-		go func() {
-			defer close(winchExited)
-			for {
-				select {
-				case <-winchDone:
-					return
-				default:
-				}
-				select {
-				case <-winchDone:
-					return
-				case <-winchCh:
-					if cols, rows, err := term.GetSize(fd); err == nil {
-						_ = pty.Setsize(ptmx, &pty.Winsize{Cols: uint16(cols), Rows: uint16(rows)})
-						ring.Push(trace.Event{
-							TS:   time.Now().UTC(),
-							Type: trace.TypeResize,
-							Cols: uint16(cols),
-							Rows: uint16(rows),
-						})
-					}
-				}
+		if v > math.MaxUint16 {
+			return math.MaxUint16
+		}
+		return uint16(v)
+	}
+	return clamp(cols), clamp(rows)
+}
+
+func watchWinch(ptmx *os.File, fd int, ring *RingBuffer, winchCh <-chan os.Signal, winchDone <-chan struct{}, winchExited chan<- struct{}) {
+	defer close(winchExited)
+	for {
+		select {
+		case <-winchDone:
+			return
+		default:
+		}
+		select {
+		case <-winchDone:
+			return
+		case <-winchCh:
+			if cols, rows, err := term.GetSize(fd); err == nil {
+				uCols, uRows := clampTermSize(cols, rows)
+				_ = pty.Setsize(ptmx, &pty.Winsize{Cols: uCols, Rows: uRows})
+				ring.Push(trace.Event{
+					TS:   time.Now().UTC(),
+					Type: trace.TypeResize,
+					Cols: uCols,
+					Rows: uRows,
+				})
 			}
-		}()
+		}
 	}
+}
 
-	// Forward SIGINT / SIGTERM strictly to the recorded child process group (-pid).
-	var childReaped atomic.Bool
+func forwardChildSignals(cmd *exec.Cmd, ring *RingBuffer, childReaped *atomic.Bool) func() {
 	sigCh := make(chan os.Signal, 2)
 	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
 	sigStopCh := make(chan struct{})
@@ -201,7 +268,6 @@ func Record(ctx context.Context, args []string, opts Options) (*Result, error) {
 			<-sigDone
 		})
 	}
-	defer stopSignals()
 	go func() {
 		defer close(sigDone)
 		for {
@@ -227,44 +293,42 @@ func Record(ctx context.Context, args []string, opts Options) (*Result, error) {
 			}
 		}
 	}()
+	return stopSignals
+}
 
-	// Forward stdin -> PTY master when interactive or explicit non-nil reader supplied.
-	if opts.Stdin != nil || (stdinFile != nil && term.IsTerminal(int(stdinFile.Fd()))) {
-		reader := opts.Stdin
-		if reader == nil {
-			reader = stdinFile
-		}
-		go func() {
-			buf := make([]byte, 4096)
-			for {
-				n, rerr := reader.Read(buf)
-				if n > 0 {
-					chunk := make([]byte, n)
-					copy(chunk, buf[:n])
-					_, _ = ptmx.Write(chunk)
-					if opts.RecordStdin {
-						ring.Push(trace.Event{
-							TS:   time.Now().UTC(),
-							Type: trace.TypeStdin,
-							Data: string(chunk),
-						})
-					}
-				}
-				if rerr != nil {
-					return
+func forwardPTYStdin(ptmx *os.File, stdin io.Reader, stdinFile *os.File, recordStdin bool, ring *RingBuffer) {
+	if stdin == nil && (stdinFile == nil || !term.IsTerminal(int(stdinFile.Fd()))) {
+		return
+	}
+	reader := stdin
+	if reader == nil {
+		reader = stdinFile
+	}
+	go func() {
+		buf := make([]byte, 4096)
+		for {
+			n, rerr := reader.Read(buf)
+			if n > 0 {
+				chunk := make([]byte, n)
+				copy(chunk, buf[:n])
+				_, _ = ptmx.Write(chunk)
+				if recordStdin {
+					ring.Push(trace.Event{
+						TS:   time.Now().UTC(),
+						Type: trace.TypeStdin,
+						Data: string(chunk),
+					})
 				}
 			}
-		}()
-	}
+			if rerr != nil {
+				return
+			}
+		}
+	}()
+}
 
-	outWriter := opts.Stdout
-	if outWriter == nil {
-		outWriter = os.Stdout
-	}
-
-	// Read PTY master -> user stdout + non-blocking ring buffer + bounded tail for cmd_exit.
-	var tailBuf boundedTail
-	tailBuf.max = 32 * 1024
+func readPTYOutput(ptmx *os.File, outWriter io.Writer, ring *RingBuffer) (<-chan struct{}, *boundedTail) {
+	tailBuf := &boundedTail{max: 32 * 1024}
 	readDone := make(chan struct{})
 	go func() {
 		defer close(readDone)
@@ -286,11 +350,10 @@ func Record(ctx context.Context, args []string, opts Options) (*Result, error) {
 			}
 		}
 	}()
+	return readDone, tailBuf
+}
 
-	waitErr := cmd.Wait()
-	childReaped.Store(true)
-	stopSignals()
-	stopWinch()
+func drainPTYOutput(ptmx *os.File, readDone <-chan struct{}) {
 	// Allow the PTY reader goroutine to drain any buffered child output until slave-close EOF/EIO.
 	// Only force-close ptmx after a bounded grace period if a detached grandchild holds the slave fd open.
 	select {
@@ -300,7 +363,17 @@ func Record(ctx context.Context, args []string, opts Options) (*Result, error) {
 		<-readDone
 	}
 	_ = ptmx.Close()
+}
 
+func finalizeRecording(
+	tw *trace.Writer,
+	ring *RingBuffer,
+	waitFlusher func() error,
+	tailBuf *boundedTail,
+	waitErr error,
+	cmdStr, cwd, repoName string,
+	startTime time.Time,
+) (*Result, error) {
 	exitCode := 0
 	if waitErr != nil {
 		var exitErr *exec.ExitError
@@ -335,15 +408,12 @@ func Record(ctx context.Context, args []string, opts Options) (*Result, error) {
 	})
 
 	ring.Close()
-	flushWG.Wait()
+	fErr := waitFlusher()
 
 	shaHex, sizeBytes, closeErr := tw.Close()
 	if closeErr != nil {
 		return nil, fmt.Errorf("close trace: %w", closeErr)
 	}
-	flushErrMu.Lock()
-	fErr := flushErr
-	flushErrMu.Unlock()
 	if fErr != nil {
 		return nil, fmt.Errorf("write trace events: %w", fErr)
 	}

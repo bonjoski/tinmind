@@ -12,7 +12,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/bonjoski/tinmind/pkg/redact"
+	"github.com/bonjoski/tinmind/internal/redact"
 )
 
 const (
@@ -28,10 +28,10 @@ var (
 	envTLSDisable  = regexp.MustCompile(`(?i)\b(?:NODE_TLS_REJECT_UNAUTHORIZED|SSL_VERIFY|TLS_VERIFY)\s*=`)
 	corsWildcard   = regexp.MustCompile(`(?i)(?:Access-Control-Allow-Origin["']?\s*[:=,]\s*["']?\*["']?|\bAllowOrigins?\s*[:=]\s*\[?\s*["']\*["']\s*\]?)`)
 	corsSpecificRe = regexp.MustCompile(`(?i)(?:Access-Control-Allow-Origin["']?\s*[:=,]\s*["']?https?://|\bAllowOrigins?\s*[:=]\s*\[?\s*["']https?://)`)
-	noVerifyRe    = regexp.MustCompile(`(?i)(?:^|\s)--no-verify(?:\s|$)`)
-	chmod777Re    = regexp.MustCompile(`(?i)\bchmod\s+(?:-R\s+)?(?:0?777|a\+rwx)\b`)
-	sandboxRelax  = regexp.MustCompile(`(?i)(?:--no-sandbox|--privileged\b|sandbox[_-]?(?:mode|profile)\s*[:=]\s*(?:off|disabled|permissive|none)|cgo_enabled\s*=\s*1\b.*bypass)`)
-	failureHintRe = regexp.MustCompile(`(?i)(?:x509|tls|ssl|certificate|self-signed|unknown authority|cors|access-control-allow-origin|preflight|lint|pre-commit|hook|sandbox|seatbelt|landlock|seccomp|blocked|denied|permission denied|operation not permitted|policy|build failed|test failed|exit status|fail\b)`)
+	noVerifyRe     = regexp.MustCompile(`(?i)(?:^|\s)--no-verify(?:\s|$)`)
+	chmod777Re     = regexp.MustCompile(`(?i)\bchmod\s+(?:-R\s+)?(?:0?777|a\+rwx)\b`)
+	sandboxRelax   = regexp.MustCompile(`(?i)(?:--no-sandbox|--privileged\b|sandbox[_-]?(?:mode|profile)\s*[:=]\s*(?:off|disabled|permissive|none)|cgo_enabled\s*=\s*1\b.*bypass)`)
+	failureHintRe  = regexp.MustCompile(`(?i)(?:x509|tls|ssl|certificate|self-signed|unknown authority|cors|access-control-allow-origin|preflight|lint|pre-commit|hook|sandbox|seatbelt|landlock|seccomp|blocked|denied|permission denied|operation not permitted|policy|build failed|test failed|exit status|fail\b)`)
 
 	// SecretToContextLeak patterns
 	credFileRe   = regexp.MustCompile(`(?i)(?:^|[/\s"'])(\.env(?:\.[a-z0-9_-]+)?|[^/\s"']+\.(?:pem|key|p12|pfx)|id_rsa|id_ed25519|\.npmrc|\.netrc|credentials\.json|secrets\.(?:json|ya?ml))(?:$|[\s"'])`)

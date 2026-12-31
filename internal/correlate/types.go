@@ -54,12 +54,12 @@ const (
 
 // EventRecord is the normalized, scrubbed correlation unit across traces, receipts, and JSONL streams.
 type EventRecord struct {
-	SessionID         string            `json:"session_id"`
-	Seq               uint64            `json:"seq"`
-	Timestamp         time.Time         `json:"timestamp"`
-	Source            string            `json:"source"`
-	Kind              EventKind         `json:"kind"`
-	Summary           string            `json:"summary"`
+	SessionID          string            `json:"session_id"`
+	Seq                uint64            `json:"seq"`
+	Timestamp          time.Time         `json:"timestamp"`
+	Source             string            `json:"source"`
+	Kind               EventKind         `json:"kind"`
+	Summary            string            `json:"summary"`
 	FilePath           string            `json:"file_path,omitempty"`
 	SecretFingerprint  string            `json:"secret_fingerprint,omitempty"`
 	SecretFingerprints []string          `json:"secret_fingerprints,omitempty"`

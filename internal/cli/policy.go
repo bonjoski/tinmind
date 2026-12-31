@@ -1,4 +1,4 @@
-package main
+package cli
 
 import (
 	"encoding/json"
@@ -6,8 +6,8 @@ import (
 	"fmt"
 	"io"
 
-	"github.com/bonjoski/tinmind/pkg/epvp"
-	"github.com/bonjoski/tinmind/pkg/ux"
+	"github.com/bonjoski/tinmind/internal/epvp"
+	"github.com/bonjoski/tinmind/internal/ux"
 )
 
 func cmdPolicy(args []string, stdin io.Reader, stdout, stderr io.Writer) int {

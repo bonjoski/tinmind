@@ -1,4 +1,4 @@
-package main
+package cli
 
 import (
 	"bytes"
@@ -12,9 +12,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/bonjoski/tinmind/pkg/correlate"
+	"github.com/bonjoski/tinmind/internal/correlate"
+	"github.com/bonjoski/tinmind/internal/ux"
 	"github.com/bonjoski/tinmind/pkg/trace"
-	"github.com/bonjoski/tinmind/pkg/ux"
 	"github.com/bonjoski/tinmind/pkg/version"
 )
 

@@ -16,8 +16,8 @@ import (
 	"strings"
 	"unicode/utf8"
 
-	"github.com/bonjoski/tinmind/pkg/receipt"
-	"github.com/bonjoski/tinmind/pkg/redact"
+	"github.com/bonjoski/tinmind/internal/receipt"
+	"github.com/bonjoski/tinmind/internal/redact"
 	"github.com/bonjoski/tinmind/pkg/trace"
 )
 
@@ -64,33 +64,7 @@ func NormalizeEventRecordWithSalt(ev EventRecord, fallbackSeq uint64, sessionSal
 		fps = append(fps, fp)
 	}
 
-	var meta map[string]string
-	redactionTriggered := false
-	if len(ev.Metadata) > 0 {
-		meta = make(map[string]string, len(ev.Metadata))
-		for k, v := range ev.Metadata {
-			ck := sanitizeBounded(k, 64)
-			if ck == "" {
-				continue
-			}
-			// Never allow untrusted input to downgrade redaction state via metadata["redacted"] = "false".
-			if ck == "redacted" {
-				if strings.EqualFold(strings.TrimSpace(v), "true") {
-					redactionTriggered = true
-				}
-				continue
-			}
-			stripped := redact.StripAllANSI(v)
-			scrubbed, fieldFPs := redact.ScrubTextWithFingerprints(v, sessionSalt)
-			if scrubbed != stripped || strings.Contains(scrubbed, redact.Placeholder) {
-				redactionTriggered = true
-			}
-			for _, fp := range fieldFPs {
-				addFP(fp)
-			}
-			meta[ck] = truncateUTF8(scrubbed, 2048)
-		}
-	}
+	meta, redactionTriggered := normalizeMetadata(ev.Metadata, sessionSalt, addFP)
 
 	rawSummary := ev.Summary
 	if ev.Kind == EventKindFileWrite && rawSummary != "" {
@@ -104,34 +78,14 @@ func NormalizeEventRecordWithSalt(ev EventRecord, fallbackSeq uint64, sessionSal
 		}
 	}
 
-	strippedSummary := redact.StripAllANSI(rawSummary)
-	scrubbedSummary, sumFPs := redact.ScrubTextWithFingerprints(rawSummary, sessionSalt)
-	if scrubbedSummary != strippedSummary || strings.Contains(scrubbedSummary, redact.Placeholder) ||
-		strings.Contains(scrubbedSummary, "[LOCKSMITH_SLICE_") || strings.Contains(scrubbedSummary, "[SECRET_REF_") {
+	scrubbedSummary, sumRedacted := scrubWithMarkers(rawSummary, sessionSalt, addFP)
+	if sumRedacted {
 		redactionTriggered = true
-	}
-	for _, fp := range sumFPs {
-		addFP(fp)
 	}
 	ev.Summary = truncateUTF8(scrubbedSummary, MaxSummaryBytes)
 
-	if strings.TrimSpace(ev.SecretFingerprint) != "" {
-		if norm, ok := redact.NormalizeFingerprint(ev.SecretFingerprint); ok {
-			addFP(norm)
-		} else {
-			// Refuse potential plaintext secret smuggled in SecretFingerprint fail-closed.
-			redactionTriggered = true
-		}
-	}
-	for _, rawFP := range ev.SecretFingerprints {
-		if strings.TrimSpace(rawFP) == "" {
-			continue
-		}
-		if norm, ok := redact.NormalizeFingerprint(rawFP); ok {
-			addFP(norm)
-		} else {
-			redactionTriggered = true
-		}
+	if normalizeEventFingerprints(ev.SecretFingerprint, ev.SecretFingerprints, addFP) {
+		redactionTriggered = true
 	}
 
 	if len(fps) > 0 {
@@ -155,6 +109,73 @@ func NormalizeEventRecordWithSalt(ev EventRecord, fallbackSeq uint64, sessionSal
 
 	ev.Metadata = meta
 	return ev
+}
+
+func normalizeMetadata(raw map[string]string, sessionSalt []byte, addFP func(string)) (map[string]string, bool) {
+	if len(raw) == 0 {
+		return nil, false
+	}
+	meta := make(map[string]string, len(raw))
+	redactionTriggered := false
+	for k, v := range raw {
+		ck := sanitizeBounded(k, 64)
+		if ck == "" {
+			continue
+		}
+		// Never allow untrusted input to downgrade redaction state via metadata["redacted"] = "false".
+		if ck == "redacted" {
+			if strings.EqualFold(strings.TrimSpace(v), "true") {
+				redactionTriggered = true
+			}
+			continue
+		}
+		stripped := redact.StripAllANSI(v)
+		scrubbed, fieldFPs := redact.ScrubTextWithFingerprints(v, sessionSalt)
+		if scrubbed != stripped || strings.Contains(scrubbed, redact.Placeholder) {
+			redactionTriggered = true
+		}
+		for _, fp := range fieldFPs {
+			addFP(fp)
+		}
+		meta[ck] = truncateUTF8(scrubbed, 2048)
+	}
+	return meta, redactionTriggered
+}
+
+func scrubWithMarkers(raw string, sessionSalt []byte, addFP func(string)) (string, bool) {
+	stripped := redact.StripAllANSI(raw)
+	scrubbed, fps := redact.ScrubTextWithFingerprints(raw, sessionSalt)
+	redacted := scrubbed != stripped ||
+		strings.Contains(scrubbed, redact.Placeholder) ||
+		strings.Contains(scrubbed, "[LOCKSMITH_SLICE_") ||
+		strings.Contains(scrubbed, "[SECRET_REF_")
+	for _, fp := range fps {
+		addFP(fp)
+	}
+	return scrubbed, redacted
+}
+
+func normalizeEventFingerprints(primary string, extra []string, addFP func(string)) bool {
+	redacted := false
+	if strings.TrimSpace(primary) != "" {
+		if norm, ok := redact.NormalizeFingerprint(primary); ok {
+			addFP(norm)
+		} else {
+			// Refuse potential plaintext secret smuggled in SecretFingerprint fail-closed.
+			redacted = true
+		}
+	}
+	for _, rawFP := range extra {
+		if strings.TrimSpace(rawFP) == "" {
+			continue
+		}
+		if norm, ok := redact.NormalizeFingerprint(rawFP); ok {
+			addFP(norm)
+		} else {
+			redacted = true
+		}
+	}
+	return redacted
 }
 
 // NormalizeTraceEvent maps a Tinmind Envelope v1 trace.Event into a scrubbed EventRecord.

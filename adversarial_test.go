@@ -14,12 +14,12 @@ import (
 	"testing"
 	"time"
 
-	"github.com/bonjoski/tinmind/pkg/ptyrec"
-	"github.com/bonjoski/tinmind/pkg/receipt"
-	"github.com/bonjoski/tinmind/pkg/redact"
-	"github.com/bonjoski/tinmind/pkg/replay"
+	"github.com/bonjoski/tinmind/internal/ptyrec"
+	"github.com/bonjoski/tinmind/internal/receipt"
+	"github.com/bonjoski/tinmind/internal/redact"
+	"github.com/bonjoski/tinmind/internal/replay"
+	"github.com/bonjoski/tinmind/internal/ux"
 	"github.com/bonjoski/tinmind/pkg/trace"
-	"github.com/bonjoski/tinmind/pkg/ux"
 	"github.com/klauspost/compress/zstd"
 )
 

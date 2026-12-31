@@ -56,3 +56,19 @@ func TestNormalizeFingerprint_FailClosed(t *testing.T) {
 		t.Fatalf("expected normalized lowercase fingerprint, got %q ok=%v", norm, ok)
 	}
 }
+
+func TestFilterANSI_TwoByteESCDoesNotSwallowFollowingByte(t *testing.T) {
+	// 2-byte ESC M (Reverse Index) followed by 'A' must not swallow 'A'.
+	if got := StripAllANSI("\x1bM" + "AKIA" + "IOSFODNN7EXAMPLE"); got != "AKIA"+"IOSFODNN7EXAMPLE" {
+		t.Fatalf("2-byte ESC swallowed following byte: got %q", got)
+	}
+	// 3-byte intermediate ESC ( B followed by 'A' must not swallow 'A'.
+	if got := StripAllANSI("\x1b(BAZ"); got != "AZ" {
+		t.Fatalf("intermediate ESC swallowed following byte: got %q", got)
+	}
+	// Split AWS key with 2-byte ESC must still be detected and scrubbed.
+	scrubbed := ScrubText("AKIA\x1bMIOSFODNN7EXAMPLE")
+	if strings.Contains(scrubbed, "EXAMPLE") || !strings.Contains(scrubbed, Placeholder) {
+		t.Fatalf("expected AKIA key split by 2-byte ESC to be scrubbed, got %q", scrubbed)
+	}
+}

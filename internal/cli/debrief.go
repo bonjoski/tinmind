@@ -1,4 +1,4 @@
-package main
+package cli
 
 import (
 	"context"
@@ -13,10 +13,10 @@ import (
 	"strings"
 	"time"
 
-	"github.com/bonjoski/tinmind/pkg/correlate"
-	"github.com/bonjoski/tinmind/pkg/epvp"
+	"github.com/bonjoski/tinmind/internal/correlate"
+	"github.com/bonjoski/tinmind/internal/epvp"
+	"github.com/bonjoski/tinmind/internal/ux"
 	"github.com/bonjoski/tinmind/pkg/trace"
-	"github.com/bonjoski/tinmind/pkg/ux"
 )
 
 type stringSliceFlag []string
@@ -34,7 +34,7 @@ func (s *stringSliceFlag) Set(val string) error {
 	return nil
 }
 
-func cmdDebrief(args []string, stdout, stderr io.Writer, activePolicy epvp.Policy, policyActive bool) int {
+func cmdDebrief(ctx context.Context, args []string, stdout, stderr io.Writer, activePolicy epvp.Policy, policyActive bool) int {
 	fs := flag.NewFlagSet("debrief", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
 
@@ -56,41 +56,9 @@ func cmdDebrief(args []string, stdout, stderr io.Writer, activePolicy epvp.Polic
 		return code
 	}
 
-	if posArg != "" && fs.NArg() > 0 {
-		return renderUsageErr(stderr, "TINMIND_DEBRIEF_ARGS", fmt.Sprintf("unexpected extra argument %q", fs.Arg(0)), "tinmind debrief --last-session", *asJSON, *showWhy)
-	}
-	if posArg == "" && fs.NArg() > 0 {
-		if fs.NArg() > 1 {
-			return renderUsageErr(stderr, "TINMIND_DEBRIEF_ARGS", fmt.Sprintf("unexpected extra argument %q", fs.Arg(1)), "tinmind debrief --last-session", *asJSON, *showWhy)
-		}
-		posArg = fs.Arg(0)
-	}
-
-	targetSession := strings.TrimSpace(*sessionFlag)
-	if *lastSession && (targetSession != "" || posArg != "") {
-		return renderUsageErr(stderr, "TINMIND_DEBRIEF_CONFLICT", "cannot combine --last-session with --session or positional trace ID", "tinmind debrief --last-session", *asJSON, *showWhy)
-	}
-	if targetSession != "" && posArg != "" {
-		return renderUsageErr(stderr, "TINMIND_DEBRIEF_CONFLICT", "cannot combine --session with positional trace ID", "tinmind debrief --session "+targetSession, *asJSON, *showWhy)
-	}
-
-	traceSelector := targetSession
-	if traceSelector == "" {
-		traceSelector = posArg
-	}
-	if *lastSession {
-		traceSelector = "latest"
-	}
-
-	if traceSelector == "" && len(eventStreams) == 0 {
-		return renderFixForward(stderr, &ux.FixForwardError{
-			Tool:           "tinmind",
-			Code:           "TINMIND_MISSING_SESSION",
-			Summary:        "either --last-session, --session <id>, or --event-stream <path> is required",
-			RemediationCmd: "tinmind debrief --last-session",
-			WhyOneLiner:    "Debrief needs a recorded trace or local JSONL event stream to analyze for compound bypass chains.",
-			ExitCode:       ux.ExitUsageErr,
-		}, *asJSON, *showWhy)
+	traceSelector, code, ok := resolveDebriefSelector(fs, posArg, *lastSession, *sessionFlag, len(eventStreams), stderr, *asJSON, *showWhy)
+	if !ok {
+		return code
 	}
 
 	window, err := time.ParseDuration(strings.TrimSpace(*windowStr))
@@ -121,64 +89,12 @@ func cmdDebrief(args []string, stdout, stderr io.Writer, activePolicy epvp.Polic
 		return renderDebriefErr(stderr, err, *asJSON, *showWhy)
 	}
 
-	var allEvents []correlate.EventRecord
-	var resolvedSessionID string
-	var resolvedTracePath string
-
-	if traceSelector != "" {
-		dir, err := resolvePrimaryDir(*traceDir)
-		if err != nil {
-			return renderTraceErr(stderr, err, *asJSON, *showWhy)
-		}
-		info, err := resolveTraceOrLatest(dir, traceSelector, *includeLegacy, fallbackDirs(*traceDir)...)
-		if err != nil {
-			return renderTraceErr(stderr, err, *asJSON, *showWhy)
-		}
-		resolvedSessionID = info.ID
-		resolvedTracePath = info.Path
-
-		var seqFallback uint64
-		err = trace.StreamEvents(info, trace.DefaultMaxDecompressedBytes, func(ev trace.Event) error {
-			seqFallback++
-			allEvents = append(allEvents, correlate.NormalizeTraceEvent(ev, info.ID, seqFallback))
-			return nil
-		})
-		if err != nil {
-			return renderTraceErr(stderr, err, *asJSON, *showWhy)
-		}
-
-		// Load optional BLPR-v1 receipt sidecar if present (fail closed on symlinks).
-		sidecarPath := filepath.Join(info.Dir, info.ID+".receipt.dsse.json")
-		if fi, sErr := os.Lstat(sidecarPath); sErr == nil {
-			if fi.Mode()&os.ModeSymlink != 0 {
-				return renderTraceErr(stderr, fmt.Errorf("%w: %s", trace.ErrSymlinkRefused, sidecarPath), *asJSON, *showWhy)
-			}
-			rcptEvents, rErr := correlate.LoadReceiptEvents(sidecarPath, info.ID)
-			if rErr != nil {
-				return renderDebriefErr(stderr, rErr, *asJSON, *showWhy)
-			}
-			allEvents = append(allEvents, rcptEvents...)
-		} else if !os.IsNotExist(sErr) {
-			return renderTraceErr(stderr, sErr, *asJSON, *showWhy)
-		}
+	allEvents, resolvedSessionID, resolvedTracePath, code := collectDebriefEvents(traceSelector, *traceDir, *includeLegacy, eventStreams, stderr, *asJSON, *showWhy)
+	if code != ux.ExitOK {
+		return code
 	}
 
-	if len(eventStreams) > 0 {
-		streamSalt := make([]byte, 32)
-		if _, rErr := rand.Read(streamSalt); rErr != nil {
-			return renderDebriefErr(stderr, rErr, *asJSON, *showWhy)
-		}
-		defer clear(streamSalt)
-		for _, streamPath := range eventStreams {
-			streamEvents, err := correlate.ReadEventStreamWithSalt(streamPath, correlate.MaxStreamBytes, streamSalt)
-			if err != nil {
-				return renderDebriefErr(stderr, err, *asJSON, *showWhy)
-			}
-			allEvents = append(allEvents, streamEvents...)
-		}
-	}
-
-	report, err := engine.Analyze(context.Background(), resolvedSessionID, resolvedTracePath, allEvents)
+	report, err := engine.Analyze(ctx, resolvedSessionID, resolvedTracePath, allEvents)
 	if err != nil {
 		return renderDebriefErr(stderr, err, *asJSON, *showWhy)
 	}
@@ -200,6 +116,106 @@ func cmdDebrief(args []string, stdout, stderr io.Writer, activePolicy epvp.Polic
 
 	renderDebriefHuman(stdout, report, trimmedOut, *showWhy)
 	return ux.ExitOK
+}
+
+func resolveDebriefSelector(fs *flag.FlagSet, posArg string, lastSession bool, sessionFlag string, streamCount int, stderr io.Writer, asJSON, showWhy bool) (string, int, bool) {
+	if posArg != "" && fs.NArg() > 0 {
+		return "", renderUsageErr(stderr, "TINMIND_DEBRIEF_ARGS", fmt.Sprintf("unexpected extra argument %q", fs.Arg(0)), "tinmind debrief --last-session", asJSON, showWhy), false
+	}
+	if posArg == "" && fs.NArg() > 0 {
+		if fs.NArg() > 1 {
+			return "", renderUsageErr(stderr, "TINMIND_DEBRIEF_ARGS", fmt.Sprintf("unexpected extra argument %q", fs.Arg(1)), "tinmind debrief --last-session", asJSON, showWhy), false
+		}
+		posArg = fs.Arg(0)
+	}
+
+	targetSession := strings.TrimSpace(sessionFlag)
+	if lastSession && (targetSession != "" || posArg != "") {
+		return "", renderUsageErr(stderr, "TINMIND_DEBRIEF_CONFLICT", "cannot combine --last-session with --session or positional trace ID", "tinmind debrief --last-session", asJSON, showWhy), false
+	}
+	if targetSession != "" && posArg != "" {
+		return "", renderUsageErr(stderr, "TINMIND_DEBRIEF_CONFLICT", "cannot combine --session with positional trace ID", "tinmind debrief --session "+targetSession, asJSON, showWhy), false
+	}
+
+	traceSelector := targetSession
+	if traceSelector == "" {
+		traceSelector = posArg
+	}
+	if lastSession {
+		traceSelector = "latest"
+	}
+
+	if traceSelector == "" && streamCount == 0 {
+		return "", renderFixForward(stderr, &ux.FixForwardError{
+			Tool:           "tinmind",
+			Code:           "TINMIND_MISSING_SESSION",
+			Summary:        "either --last-session, --session <id>, or --event-stream <path> is required",
+			RemediationCmd: "tinmind debrief --last-session",
+			WhyOneLiner:    "Debrief needs a recorded trace or local JSONL event stream to analyze for compound bypass chains.",
+			ExitCode:       ux.ExitUsageErr,
+		}, asJSON, showWhy), false
+	}
+	return traceSelector, ux.ExitOK, true
+}
+
+func collectDebriefEvents(traceSelector, traceDir string, includeLegacy bool, eventStreams []string, stderr io.Writer, asJSON, showWhy bool) ([]correlate.EventRecord, string, string, int) {
+	var allEvents []correlate.EventRecord
+	var resolvedSessionID string
+	var resolvedTracePath string
+
+	if traceSelector != "" {
+		dir, err := resolvePrimaryDir(traceDir)
+		if err != nil {
+			return nil, "", "", renderTraceErr(stderr, err, asJSON, showWhy)
+		}
+		info, err := resolveTraceOrLatest(dir, traceSelector, includeLegacy, fallbackDirs(traceDir)...)
+		if err != nil {
+			return nil, "", "", renderTraceErr(stderr, err, asJSON, showWhy)
+		}
+		resolvedSessionID = info.ID
+		resolvedTracePath = info.Path
+
+		var seqFallback uint64
+		err = trace.StreamEvents(info, trace.DefaultMaxDecompressedBytes, func(ev trace.Event) error {
+			seqFallback++
+			allEvents = append(allEvents, correlate.NormalizeTraceEvent(ev, info.ID, seqFallback))
+			return nil
+		})
+		if err != nil {
+			return nil, "", "", renderTraceErr(stderr, err, asJSON, showWhy)
+		}
+
+		// Load optional BLPR-v1 receipt sidecar if present (fail closed on symlinks).
+		sidecarPath := filepath.Join(info.Dir, info.ID+".receipt.dsse.json")
+		if fi, sErr := os.Lstat(sidecarPath); sErr == nil {
+			if fi.Mode()&os.ModeSymlink != 0 {
+				return nil, "", "", renderTraceErr(stderr, fmt.Errorf("%w: %s", trace.ErrSymlinkRefused, sidecarPath), asJSON, showWhy)
+			}
+			rcptEvents, rErr := correlate.LoadReceiptEvents(sidecarPath, info.ID)
+			if rErr != nil {
+				return nil, "", "", renderDebriefErr(stderr, rErr, asJSON, showWhy)
+			}
+			allEvents = append(allEvents, rcptEvents...)
+		} else if !os.IsNotExist(sErr) {
+			return nil, "", "", renderTraceErr(stderr, sErr, asJSON, showWhy)
+		}
+	}
+
+	if len(eventStreams) > 0 {
+		streamSalt := make([]byte, 32)
+		if _, rErr := rand.Read(streamSalt); rErr != nil {
+			return nil, "", "", renderDebriefErr(stderr, rErr, asJSON, showWhy)
+		}
+		defer clear(streamSalt)
+		for _, streamPath := range eventStreams {
+			streamEvents, err := correlate.ReadEventStreamWithSalt(streamPath, correlate.MaxStreamBytes, streamSalt)
+			if err != nil {
+				return nil, "", "", renderDebriefErr(stderr, err, asJSON, showWhy)
+			}
+			allEvents = append(allEvents, streamEvents...)
+		}
+	}
+	return allEvents, resolvedSessionID, resolvedTracePath, ux.ExitOK
 }
 
 func writeDebriefReportAtomic(outPath string, report *correlate.DebriefReport) error {

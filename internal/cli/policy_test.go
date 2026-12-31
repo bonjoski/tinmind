@@ -1,4 +1,4 @@
-package main
+package cli
 
 import (
 	"bytes"
@@ -7,8 +7,8 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/bonjoski/tinmind/pkg/epvp"
-	"github.com/bonjoski/tinmind/pkg/ux"
+	"github.com/bonjoski/tinmind/internal/epvp"
+	"github.com/bonjoski/tinmind/internal/ux"
 )
 
 func TestCLI_PolicyManifestAndValidate(t *testing.T) {

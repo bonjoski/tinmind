@@ -107,42 +107,9 @@ type EmitOptions struct {
 // <WorktreeRoot>/.fabrial/receipts/<session_id>/<unix_ms>-tinmind-<rcpt_id>.dsse.json (0600)
 // via os.OpenRoot, refusing any symlink along the path.
 func Emit(summary trace.Summary, opts EmitOptions) (string, *DSSEEnvelope, error) {
-	worktree := strings.TrimSpace(opts.WorktreeRoot)
-	if worktree == "" {
-		var err error
-		worktree, err = os.Getwd()
-		if err != nil {
-			return "", nil, err
-		}
-	}
-	absRoot, err := filepath.Abs(worktree)
+	absRoot, sessionID, headSHA, actorMode, err := resolveEmitContext(opts)
 	if err != nil {
 		return "", nil, err
-	}
-
-	sessionID := strings.TrimSpace(opts.SessionID)
-	if sessionID == "" {
-		sessionID = strings.TrimSpace(os.Getenv("FABRIAL_SESSION_ID"))
-	}
-	if sessionID == "" {
-		var b [12]byte
-		if _, err := rand.Read(b[:]); err != nil {
-			return "", nil, err
-		}
-		sessionID = "sess_" + hex.EncodeToString(b[:])
-	}
-	if !sessionIDRe.MatchString(sessionID) {
-		return "", nil, fmt.Errorf("%w: %q", ErrInvalidSessionID, sessionID)
-	}
-
-	headSHA := strings.TrimSpace(opts.WorktreeHeadSHA)
-	if !headSHARe.MatchString(headSHA) {
-		headSHA = "0000000"
-	}
-
-	actorMode := strings.TrimSpace(opts.ActorMode)
-	if actorMode != "sdlc" && actorMode != "aidlc" {
-		actorMode = "aidlc"
 	}
 
 	digest := strings.ToLower(strings.TrimSpace(summary.SHA512))
@@ -151,11 +118,69 @@ func Emit(summary trace.Summary, opts EmitOptions) (string, *DSSEEnvelope, error
 	}
 
 	var rcptBytes [12]byte
-	if _, err := rand.Read(rcptBytes[:]); err != nil {
-		return "", nil, err
+	if _, rErr := rand.Read(rcptBytes[:]); rErr != nil {
+		return "", nil, rErr
 	}
 	rcptID := "rcpt_" + hex.EncodeToString(rcptBytes[:])
 
+	payload, err := buildReceiptPayload(summary, sessionID, actorMode, headSHA, rcptID, digest)
+	if err != nil {
+		return "", nil, err
+	}
+
+	env, err := signReceiptPayload(payload, sessionID, opts.SigningKey)
+	if err != nil {
+		return "", nil, err
+	}
+
+	outPath, err := writeAtomic(absRoot, sessionID, rcptID, env)
+	if err != nil {
+		return "", nil, err
+	}
+	return outPath, env, nil
+}
+
+func resolveEmitContext(opts EmitOptions) (absRoot, sessionID, headSHA, actorMode string, err error) {
+	worktree := strings.TrimSpace(opts.WorktreeRoot)
+	if worktree == "" {
+		worktree, err = os.Getwd()
+		if err != nil {
+			return "", "", "", "", err
+		}
+	}
+	absRoot, err = filepath.Abs(worktree)
+	if err != nil {
+		return "", "", "", "", err
+	}
+
+	sessionID = strings.TrimSpace(opts.SessionID)
+	if sessionID == "" {
+		sessionID = strings.TrimSpace(os.Getenv("FABRIAL_SESSION_ID"))
+	}
+	if sessionID == "" {
+		var b [12]byte
+		if _, err = rand.Read(b[:]); err != nil {
+			return "", "", "", "", err
+		}
+		sessionID = "sess_" + hex.EncodeToString(b[:])
+	}
+	if !sessionIDRe.MatchString(sessionID) {
+		return "", "", "", "", fmt.Errorf("%w: %q", ErrInvalidSessionID, sessionID)
+	}
+
+	headSHA = strings.TrimSpace(opts.WorktreeHeadSHA)
+	if !headSHARe.MatchString(headSHA) {
+		headSHA = "0000000"
+	}
+
+	actorMode = strings.TrimSpace(opts.ActorMode)
+	if actorMode != "sdlc" && actorMode != "aidlc" {
+		actorMode = "aidlc"
+	}
+	return absRoot, sessionID, headSHA, actorMode, nil
+}
+
+func buildReceiptPayload(summary trace.Summary, sessionID, actorMode, headSHA, rcptID, digest string) ([]byte, error) {
 	verdict := "allow"
 	if summary.FailureCount > 0 || (summary.ExitCode != nil && *summary.ExitCode != 0) {
 		verdict = "warn"
@@ -173,7 +198,7 @@ func Emit(summary trace.Summary, opts EmitOptions) (string, *DSSEEnvelope, error
 	}
 	claimsRaw, err := json.Marshal(claimsObj)
 	if err != nil {
-		return "", nil, err
+		return nil, err
 	}
 
 	stmt := Statement{
@@ -202,42 +227,34 @@ func Emit(summary trace.Summary, opts EmitOptions) (string, *DSSEEnvelope, error
 			Claims:  claimsRaw,
 		},
 	}
+	return json.Marshal(&stmt)
+}
 
-	payload, err := json.Marshal(&stmt)
-	if err != nil {
-		return "", nil, err
-	}
-
-	priv := opts.SigningKey
+func signReceiptPayload(payload []byte, sessionID string, priv *mldsa.PrivateKey) (*DSSEEnvelope, error) {
+	var err error
 	if priv == nil {
 		priv, err = mldsa.GenerateKey(mldsa.MLDSA87())
 		if err != nil {
-			return "", nil, err
+			return nil, err
 		}
 	} else if priv.PublicKey().Parameters() != mldsa.MLDSA87() {
-		return "", nil, fmt.Errorf("unsupported ML-DSA parameter set %v (CNSA 2.0 requires ML-DSA-87)", priv.PublicKey().Parameters())
+		return nil, fmt.Errorf("unsupported ML-DSA parameter set %v (CNSA 2.0 requires ML-DSA-87)", priv.PublicKey().Parameters())
 	}
 
 	pae := dssePAE(DSSEPayloadType, payload)
 	sig, err := priv.Sign(nil, pae, nil)
 	if err != nil {
-		return "", nil, fmt.Errorf("sign DSSE receipt: %w", err)
+		return nil, fmt.Errorf("sign DSSE receipt: %w", err)
 	}
 
-	env := &DSSEEnvelope{
+	return &DSSEEnvelope{
 		PayloadType: DSSEPayloadType,
 		Payload:     base64.StdEncoding.EncodeToString(payload),
 		Signatures: []DSSESignature{{
 			KeyID: SPIFFESessionPrefix + sessionID,
 			Sig:   base64.StdEncoding.EncodeToString(sig),
 		}},
-	}
-
-	outPath, err := writeAtomic(absRoot, sessionID, rcptID, env)
-	if err != nil {
-		return "", nil, err
-	}
-	return outPath, env, nil
+	}, nil
 }
 
 // Verify checks the ML-DSA-87 DSSE signature on env against pub (CNSA 2.0 fail-closed).

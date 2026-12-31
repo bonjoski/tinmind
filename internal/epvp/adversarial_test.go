@@ -20,7 +20,7 @@ func TestManifest_ParityWithRepoRootAndVersion(t *testing.T) {
 	}
 	embedded := ManifestBytes()
 	if !bytes.Equal(bytes.TrimSpace(rootBytes), bytes.TrimSpace(embedded)) {
-		t.Fatalf("embedded pkg/epvp/policy.manifest.json drifted from repo-root policy.manifest.json")
+		t.Fatalf("embedded internal/epvp/policy.manifest.json drifted from repo-root policy.manifest.json")
 	}
 
 	var doc map[string]any

@@ -342,107 +342,81 @@ func filterANSI(s string, keepSafeCSI bool) string {
 
 	for i := 0; i < len(runes); i++ {
 		r := runes[i]
-
-		// 7-bit ESC sequences
 		if r == 0x1b {
-			if i+1 >= len(runes) {
-				break
-			}
-			next := runes[i+1]
-			switch next {
-			case '[': // CSI: ESC [ params intermediate final
-				start := i
-				i += 2
-				paramStart := i
-				for i < len(runes) {
-					c := runes[i]
-					if c >= 0x40 && c <= 0x7e {
-						break
-					}
-					i++
-				}
-				if keepSafeCSI && i < len(runes) {
-					final := runes[i]
-					params := runes[paramStart:i]
-					if isSafeCSI(params, final) {
-						for k := start; k <= i; k++ {
-							b.WriteRune(runes[k])
-						}
-					}
-				}
-			case ']', 'P', 'X', '^', '_': // OSC / DCS / SOS / PM / APC (terminated by BEL, ST, or C1 ST)
-				i += 2
-				for i < len(runes) {
-					if runes[i] == 0x07 || runes[i] == 0x9c {
-						break
-					}
-					if runes[i] == 0x1b && i+1 < len(runes) && runes[i+1] == '\\' {
-						i++
-						break
-					}
-					i++
-				}
-			default:
-				// 2-byte or intermediate ESC sequence (always strip for safety)
-				i++
-				for i < len(runes) && runes[i] >= 0x20 && runes[i] <= 0x2f {
-					i++
-				}
-			}
+			i = consumeESCSequence(runes, i, keepSafeCSI, &b)
 			continue
 		}
-
-		// 8-bit C1 CSI (0x9B)
 		if r == 0x9b {
-			i++
-			for i < len(runes) {
-				if runes[i] >= 0x40 && runes[i] <= 0x7e {
-					break
-				}
-				i++
-			}
+			i = consumeCSISequence(runes, i+1)
 			continue
 		}
-
-		// 8-bit C1 OSC / DCS / SOS / PM / APC
 		if r == 0x9d || r == 0x90 || r == 0x98 || r == 0x9e || r == 0x9f {
-			i++
-			for i < len(runes) {
-				if runes[i] == 0x07 || runes[i] == 0x9c {
-					break
-				}
-				if runes[i] == 0x1b && i+1 < len(runes) && runes[i+1] == '\\' {
-					i++
-					break
-				}
-				i++
-			}
+			i = consumeStringTerminatedSequence(runes, i+1)
 			continue
 		}
-
-		// Preserve newline, tab, and (in PTY mode) carriage return & backspace
-		if r == '\n' || r == '\t' {
+		if r == '\n' || r == '\t' || (keepSafeCSI && (r == '\r' || r == '\b')) {
 			b.WriteRune(r)
 			continue
 		}
-		if keepSafeCSI && (r == '\r' || r == '\b') {
-			b.WriteRune(r)
+		if r < 0x20 || r == 0x7f || (r >= 0x80 && r <= 0x9f) || isUnsafeUnicode(r) {
 			continue
 		}
-
-		// Strip remaining C0, DEL, C1 controls
-		if r < 0x20 || r == 0x7f || (r >= 0x80 && r <= 0x9f) {
-			continue
-		}
-		// Strip Unicode Bidi overrides, zero-width smuggling, BOM, and Unicode Tag block
-		if isUnsafeUnicode(r) {
-			continue
-		}
-
 		b.WriteRune(r)
 	}
 
 	return b.String()
+}
+
+func consumeESCSequence(runes []rune, i int, keepSafeCSI bool, b *strings.Builder) int {
+	if i+1 >= len(runes) {
+		return len(runes)
+	}
+	next := runes[i+1]
+	switch next {
+	case '[':
+		start := i
+		paramStart := i + 2
+		end := consumeCSISequence(runes, paramStart)
+		if keepSafeCSI && end < len(runes) {
+			if isSafeCSI(runes[paramStart:end], runes[end]) {
+				for k := start; k <= end; k++ {
+					b.WriteRune(runes[k])
+				}
+			}
+		}
+		return end
+	case ']', 'P', 'X', '^', '_':
+		return consumeStringTerminatedSequence(runes, i+2)
+	default:
+		i++
+		for i < len(runes) && runes[i] >= 0x20 && runes[i] <= 0x2f {
+			i++
+		}
+		return i
+	}
+}
+
+func consumeCSISequence(runes []rune, i int) int {
+	for i < len(runes) {
+		if runes[i] >= 0x40 && runes[i] <= 0x7e {
+			return i
+		}
+		i++
+	}
+	return i
+}
+
+func consumeStringTerminatedSequence(runes []rune, i int) int {
+	for i < len(runes) {
+		if runes[i] == 0x07 || runes[i] == 0x9c {
+			return i
+		}
+		if runes[i] == 0x1b && i+1 < len(runes) && runes[i+1] == '\\' {
+			return i + 1
+		}
+		i++
+	}
+	return i
 }
 
 func isSafeCSI(params []rune, final rune) bool {

@@ -8,7 +8,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/bonjoski/tinmind/pkg/redact"
+	"github.com/bonjoski/tinmind/internal/redact"
 	"github.com/bonjoski/tinmind/pkg/trace"
 )
 
