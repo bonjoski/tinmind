@@ -7,6 +7,7 @@ require (
 	github.com/bonjoski/kit/uds v0.1.0
 	github.com/creack/pty v1.1.24
 	github.com/klauspost/compress v1.20.5
+	go.uber.org/goleak v1.3.0
 	golang.org/x/sys v0.51.0
 	golang.org/x/term v0.48.0
 )

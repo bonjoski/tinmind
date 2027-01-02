@@ -193,6 +193,7 @@ func TestRecord_GracefulSignalForwarding(t *testing.T) {
 	dir := t.TempDir()
 	ctx, cancel := context.WithCancel(context.Background())
 	go func() {
+		// Allow real OS /bin/sh subprocess to install TERM trap before cancelling.
 		time.Sleep(100 * time.Millisecond)
 		cancel()
 	}()
