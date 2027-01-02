@@ -4,7 +4,7 @@
   "epvp_version": "1.0",
   "tool": "tinmind",
   "display_name": "Tinmind PTY Flight Recorder & Replay",
-  "version": "0.4.0",
+  "version": "0.4.1",
   "description": "Sovereign local PTY flight recorder, pre-disk secret redactor, Safe-ANSI replay, and compound chain debrief engine.",
   "category": "observability",
   "documentation_url": "https://github.com/bonjoski/tinmind/blob/main/README.md",
