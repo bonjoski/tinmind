@@ -1,4 +1,4 @@
-# tinmind (`bonjoski/tinmind` v0.3.1)
+# tinmind (`bonjoski/tinmind` v0.4.0)
 
 > Sovereign local PTY flight recorder & deterministic TTY replay for autonomous coding agents (`bonjoski/tinmind`, Apache-2.0, Go 1.27+).
 
